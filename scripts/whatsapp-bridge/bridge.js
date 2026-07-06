@@ -543,6 +543,14 @@ function waitForMessageConfirmations(ids, timeoutMs = MEDIA_GROUP_CONFIRM_TIMEOU
 let sock = null;
 let connectionState = 'disconnected';
 
+function setBridgeTestSocket(mockSock, state = 'connected') {
+  if (!BRIDGE_TEST_MODE) {
+    throw new Error('setBridgeTestSocket is only available when HERMES_WHATSAPP_BRIDGE_TEST=1');
+  }
+  sock = mockSock;
+  connectionState = state;
+}
+
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -866,7 +874,7 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: process.env.WHATSAPP_BRIDGE_JSON_LIMIT || '1mb' }));
 
 // Host-header validation — defends against DNS rebinding.
 // The bridge binds loopback-only (127.0.0.1) but a victim browser on
@@ -984,6 +992,8 @@ const MIME_MAP = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 };
 
+const MAX_JPEG_THUMBNAIL_BYTES = parseInt(process.env.WHATSAPP_MAX_JPEG_THUMBNAIL_BYTES || '102400', 10);
+
 function inferMediaType(ext) {
   if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) return 'image';
   if (['mp4', 'mov', 'avi', 'mkv', '3gp'].includes(ext)) return 'video';
@@ -1004,6 +1014,93 @@ function imagePayloadFromPath(filePath, caption) {
     caption: caption || undefined,
     mimetype: MIME_MAP[ext] || 'image/jpeg',
   };
+}
+
+function isJpegBuffer(buffer) {
+  return Buffer.isBuffer(buffer)
+    && buffer.length >= 4
+    && buffer[0] === 0xff
+    && buffer[1] === 0xd8
+    && buffer[buffer.length - 2] === 0xff
+    && buffer[buffer.length - 1] === 0xd9;
+}
+
+function decodeOptionalJpegThumbnail({ thumbnailDataUrl, jpegThumbnailBase64 } = {}) {
+  const hasDataUrl = typeof thumbnailDataUrl === 'string' && thumbnailDataUrl.trim() !== '';
+  const hasBase64 = typeof jpegThumbnailBase64 === 'string' && jpegThumbnailBase64.trim() !== '';
+  if (!hasDataUrl && !hasBase64) return undefined;
+  if (hasDataUrl && hasBase64) {
+    const err = new Error('Provide only one thumbnail field: thumbnailDataUrl or jpegThumbnailBase64');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let base64;
+  if (hasDataUrl) {
+    const match = thumbnailDataUrl.trim().match(/^data:image\/(?:jpeg|jpg);base64,([A-Za-z0-9+/=\r\n]+)$/i);
+    if (!match) {
+      const err = new Error('thumbnailDataUrl must be a JPEG data URL: data:image/jpeg;base64,...');
+      err.statusCode = 400;
+      throw err;
+    }
+    base64 = match[1];
+  } else {
+    base64 = jpegThumbnailBase64.trim();
+    if (base64.startsWith('data:')) {
+      const err = new Error('jpegThumbnailBase64 must contain raw base64 only; use thumbnailDataUrl for data URLs');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!/^[A-Za-z0-9+/=\r\n]+$/.test(base64)) {
+      const err = new Error('jpegThumbnailBase64 must be valid base64');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  const buffer = Buffer.from(base64.replace(/\s/g, ''), 'base64');
+  if (!buffer.length || !isJpegBuffer(buffer)) {
+    const err = new Error('thumbnail must decode to a JPEG image');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (buffer.length > MAX_JPEG_THUMBNAIL_BYTES) {
+    const err = new Error(`thumbnail JPEG is too large: ${buffer.length} bytes > ${MAX_JPEG_THUMBNAIL_BYTES} bytes`);
+    err.statusCode = 413;
+    throw err;
+  }
+  return buffer;
+}
+
+function buildSendMediaPayload({ filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64 }) {
+  if (!filePath || !existsSync(filePath)) {
+    const err = new Error(`File not found: ${filePath || '<missing filePath>'}`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const buffer = readFileSync(filePath);
+  const ext = filePath.toLowerCase().split('.').pop();
+  const type = mediaType || inferMediaType(ext);
+
+  switch (type) {
+    case 'image':
+      return { image: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'image/jpeg' };
+    case 'video':
+      return { video: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'video/mp4' };
+    case 'document':
+    default: {
+      const msgPayload = {
+        document: buffer,
+        fileName: fileName || path.basename(filePath),
+        caption: caption || undefined,
+        mimetype: MIME_MAP[ext] || 'application/octet-stream',
+      };
+      const jpegThumbnail = decodeOptionalJpegThumbnail({ thumbnailDataUrl, jpegThumbnailBase64 });
+      if (jpegThumbnail) msgPayload.jpegThumbnail = jpegThumbnail;
+      return msgPayload;
+    }
+  }
 }
 
 async function sendMediaGroup(chatId, items, caption) {
@@ -1132,7 +1229,7 @@ app.post('/send-media', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, filePath, mediaType, caption, fileName } = req.body;
+  const { chatId, filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64 } = req.body;
   if (!chatId || !filePath) {
     return res.status(400).json({ error: 'chatId and filePath are required' });
   }
@@ -1148,12 +1245,6 @@ app.post('/send-media', async (req, res) => {
     let msgPayload;
 
     switch (type) {
-      case 'image':
-        msgPayload = { image: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'image/jpeg' };
-        break;
-      case 'video':
-        msgPayload = { video: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'video/mp4' };
-        break;
       case 'audio': {
         // WhatsApp only renders a native voice bubble (ptt) when the file is ogg/opus.
         // If the caller passes mp3, wav, m4a etc. (e.g. from Edge TTS / NeuTTS),
@@ -1182,24 +1273,19 @@ app.post('/send-media', async (req, res) => {
         msgPayload = { audio: audioBuffer, mimetype: audioMime, ptt: audioExt === 'ogg' || audioExt === 'opus' };
         break;
       }
-      case 'document':
       default:
-        msgPayload = {
-          document: buffer,
-          fileName: fileName || path.basename(filePath),
-          caption: caption || undefined,
-          mimetype: MIME_MAP[ext] || 'application/octet-stream',
-        };
+        msgPayload = buildSendMediaPayload({ filePath, mediaType: type, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64 });
         break;
     }
 
+    const thumbnailIncluded = Buffer.isBuffer(msgPayload?.jpegThumbnail);
     const sent = await sendWithTimeout(chatId, msgPayload);
 
     trackSentMessageId(sent);
 
-    res.json({ success: true, messageId: sent?.key?.id });
+    res.json({ success: true, messageId: sent?.key?.id, thumbnailIncluded });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -1313,4 +1399,8 @@ export {
   loadForwardRules,
   loadIgnoredChatIds,
   isIgnoredChat,
+  decodeOptionalJpegThumbnail,
+  buildSendMediaPayload,
+  setBridgeTestSocket,
+  app,
 };

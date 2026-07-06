@@ -111,10 +111,141 @@ function testIgnoredChatsLoad() {
   assert.equal(bridge.isIgnoredChat('120363411618137860@g.us'), false);
 }
 
+function testDocumentMediaPayloadSupportsOptionalJpegThumbnailDataUrl() {
+  const pdfPath = join(tmpdir(), `hermes-doc-${process.pid}.pdf`);
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n% test pdf\n'));
+  const thumbnail = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const payload = bridge.buildSendMediaPayload({
+    filePath: pdfPath,
+    mediaType: 'document',
+    caption: 'ECENS 6z',
+    fileName: 'ecens-6z.pdf',
+    thumbnailDataUrl: `data:image/jpeg;base64,${thumbnail.toString('base64')}`,
+  });
+
+  assert.equal(Buffer.isBuffer(payload.document), true);
+  assert.equal(payload.fileName, 'ecens-6z.pdf');
+  assert.equal(payload.caption, 'ECENS 6z');
+  assert.equal(payload.mimetype, 'application/pdf');
+  assert.equal(Buffer.isBuffer(payload.jpegThumbnail), true);
+  assert.deepEqual(payload.jpegThumbnail, thumbnail);
+}
+
+function testDocumentMediaPayloadWithoutThumbnailIsUnchanged() {
+  const pdfPath = join(tmpdir(), `hermes-doc-no-thumb-${process.pid}.pdf`);
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n% test pdf\n'));
+  const payload = bridge.buildSendMediaPayload({
+    filePath: pdfPath,
+    mediaType: 'document',
+    caption: 'ECENS 6z',
+    fileName: 'ecens-6z.pdf',
+  });
+
+  assert.equal(Object.prototype.hasOwnProperty.call(payload, 'jpegThumbnail'), false);
+  assert.deepEqual(Object.keys(payload).sort(), ['caption', 'document', 'fileName', 'mimetype'].sort());
+}
+
+function testDocumentMediaPayloadSupportsRawJpegThumbnailBase64() {
+  const pdfPath = join(tmpdir(), `hermes-doc-raw-thumb-${process.pid}.pdf`);
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n% test pdf\n'));
+  const thumbnail = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const payload = bridge.buildSendMediaPayload({
+    filePath: pdfPath,
+    mediaType: 'document',
+    jpegThumbnailBase64: thumbnail.toString('base64'),
+  });
+
+  assert.deepEqual(payload.jpegThumbnail, thumbnail);
+}
+
+function testDocumentMediaPayloadRejectsNonJpegThumbnail() {
+  const pdfPath = join(tmpdir(), `hermes-doc-bad-thumb-${process.pid}.pdf`);
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n% test pdf\n'));
+  assert.throws(
+    () => bridge.buildSendMediaPayload({
+      filePath: pdfPath,
+      mediaType: 'document',
+      thumbnailDataUrl: `data:image/png;base64,${Buffer.from('not-jpeg').toString('base64')}`,
+    }),
+    /JPEG data URL/,
+  );
+}
+
+function testDocumentMediaPayloadRejectsOversizedThumbnail() {
+  const pdfPath = join(tmpdir(), `hermes-doc-large-thumb-${process.pid}.pdf`);
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n% test pdf\n'));
+  const thumbnail = Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    Buffer.alloc(1024 * 101, 0),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+  assert.throws(
+    () => bridge.buildSendMediaPayload({
+      filePath: pdfPath,
+      mediaType: 'document',
+      jpegThumbnailBase64: thumbnail.toString('base64'),
+    }),
+    /too large/,
+  );
+}
+
+async function testSendMediaEndpointSendsSingleDocumentPayloadWithJpegThumbnail() {
+  const pdfPath = join(tmpdir(), `hermes-endpoint-doc-${process.pid}.pdf`);
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n% endpoint test pdf\n'));
+  const thumbnail = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const sentPayloads = [];
+  bridge.setBridgeTestSocket({
+    sendMessage: async (chatId, payload) => {
+      sentPayloads.push({ chatId, payload });
+      return { key: { id: 'sent-doc-with-thumb' } };
+    },
+  });
+
+  const server = bridge.app.listen(0, '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const { port } = server.address();
+    const response = await fetch(`http://127.0.0.1:${port}/send-media`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: `127.0.0.1:${port}` },
+      body: JSON.stringify({
+        chatId: '120363example@g.us',
+        filePath: pdfPath,
+        mediaType: 'document',
+        caption: 'ECENS 6z',
+        fileName: 'ecens-6z.pdf',
+        thumbnailDataUrl: `data:image/jpeg;base64,${thumbnail.toString('base64')}`,
+      }),
+    });
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(body.success, true);
+    assert.equal(body.messageId, 'sent-doc-with-thumb');
+    assert.equal(body.thumbnailIncluded, true);
+    assert.equal(sentPayloads.length, 1, 'must send exactly one WhatsApp message');
+    assert.equal(sentPayloads[0].chatId, '120363example@g.us');
+    assert.equal(Buffer.isBuffer(sentPayloads[0].payload.document), true);
+    assert.equal(sentPayloads[0].payload.fileName, 'ecens-6z.pdf');
+    assert.equal(sentPayloads[0].payload.caption, 'ECENS 6z');
+    assert.equal(sentPayloads[0].payload.mimetype, 'application/pdf');
+    assert.deepEqual(sentPayloads[0].payload.jpegThumbnail, thumbnail);
+    assert.equal(Object.prototype.hasOwnProperty.call(sentPayloads[0].payload, 'image'), false);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
 await testReceiptConfirmsAllIds();
 await testStatusConfirmsId();
 await testTimeoutRejectsWithPendingIds();
 await testErrorStatusRejects();
 testForwardRulesLoad();
 testIgnoredChatsLoad();
+testDocumentMediaPayloadSupportsOptionalJpegThumbnailDataUrl();
+testDocumentMediaPayloadWithoutThumbnailIsUnchanged();
+testDocumentMediaPayloadSupportsRawJpegThumbnailBase64();
+testDocumentMediaPayloadRejectsNonJpegThumbnail();
+testDocumentMediaPayloadRejectsOversizedThumbnail();
+await testSendMediaEndpointSendsSingleDocumentPayloadWithJpegThumbnail();
 console.log('whatsapp media-group confirmation tests OK');
