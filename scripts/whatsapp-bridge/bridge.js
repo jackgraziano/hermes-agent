@@ -551,11 +551,8 @@ function setBridgeTestSocket(mockSock, state = 'connected') {
   connectionState = state;
 }
 
-async function startSocket() {
-  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-
-  sock = makeWASocket({
+function buildSocketConfig({ state, version }) {
+  return {
     version,
     auth: state,
     logger,
@@ -563,14 +560,24 @@ async function startSocket() {
     browser: ['Hermes Agent', 'Chrome', '120.0'],
     syncFullHistory: false,
     markOnlineOnConnect: false,
+    // Let Baileys request the official high-quality URL preview from the
+    // paired phone. Do not construct manual linkPreview payloads in /send.
+    generateHighQualityLinkPreview: true,
     // Required for Baileys 7.x: without this, incoming messages that need
     // E2EE session re-establishment are silently dropped (msg.message === null)
-    getMessage: async (key) => {
+    getMessage: async (_key) => {
       // We don't maintain a message store, so return a placeholder.
       // This is enough for Baileys to complete the retry handshake.
       return { conversation: '' };
     },
-  });
+  };
+}
+
+async function startSocket() {
+  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  sock = makeWASocket(buildSocketConfig({ state, version }));
 
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
 
@@ -1072,7 +1079,30 @@ function decodeOptionalJpegThumbnail({ thumbnailDataUrl, jpegThumbnailBase64 } =
   return buffer;
 }
 
-function buildSendMediaPayload({ filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64 }) {
+function optionalPositiveInteger(value, fieldName) {
+  if (value === undefined || value === null || value === '') return undefined;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1) {
+    const err = new Error(`${fieldName} must be a positive integer`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return number;
+}
+
+function pdfDocumentMetadata({ title, pageCount, thumbnailWidth, thumbnailHeight } = {}) {
+  const metadata = {};
+  if (typeof title === 'string' && title.trim()) metadata.title = title.trim();
+  const normalizedPageCount = optionalPositiveInteger(pageCount, 'pageCount');
+  const normalizedThumbnailWidth = optionalPositiveInteger(thumbnailWidth, 'thumbnailWidth');
+  const normalizedThumbnailHeight = optionalPositiveInteger(thumbnailHeight, 'thumbnailHeight');
+  if (normalizedPageCount !== undefined) metadata.pageCount = normalizedPageCount;
+  if (normalizedThumbnailWidth !== undefined) metadata.thumbnailWidth = normalizedThumbnailWidth;
+  if (normalizedThumbnailHeight !== undefined) metadata.thumbnailHeight = normalizedThumbnailHeight;
+  return metadata;
+}
+
+function buildSendMediaPayload({ filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64, title, pageCount, thumbnailWidth, thumbnailHeight }) {
   if (!filePath || !existsSync(filePath)) {
     const err = new Error(`File not found: ${filePath || '<missing filePath>'}`);
     err.statusCode = 404;
@@ -1096,6 +1126,9 @@ function buildSendMediaPayload({ filePath, mediaType, caption, fileName, thumbna
         caption: caption || undefined,
         mimetype: MIME_MAP[ext] || 'application/octet-stream',
       };
+      if (msgPayload.mimetype === 'application/pdf') {
+        Object.assign(msgPayload, pdfDocumentMetadata({ title, pageCount, thumbnailWidth, thumbnailHeight }));
+      }
       const jpegThumbnail = decodeOptionalJpegThumbnail({ thumbnailDataUrl, jpegThumbnailBase64 });
       if (jpegThumbnail) msgPayload.jpegThumbnail = jpegThumbnail;
       return msgPayload;
@@ -1229,7 +1262,7 @@ app.post('/send-media', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64 } = req.body;
+  const { chatId, filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64, title, pageCount, thumbnailWidth, thumbnailHeight } = req.body;
   if (!chatId || !filePath) {
     return res.status(400).json({ error: 'chatId and filePath are required' });
   }
@@ -1274,16 +1307,18 @@ app.post('/send-media', async (req, res) => {
         break;
       }
       default:
-        msgPayload = buildSendMediaPayload({ filePath, mediaType: type, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64 });
+        msgPayload = buildSendMediaPayload({ filePath, mediaType: type, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64, title, pageCount, thumbnailWidth, thumbnailHeight });
         break;
     }
 
     const thumbnailIncluded = Buffer.isBuffer(msgPayload?.jpegThumbnail);
+    const documentMetadataFields = ['title', 'pageCount', 'thumbnailWidth', 'thumbnailHeight']
+      .filter(field => Object.prototype.hasOwnProperty.call(msgPayload || {}, field));
     const sent = await sendWithTimeout(chatId, msgPayload);
 
     trackSentMessageId(sent);
 
-    res.json({ success: true, messageId: sent?.key?.id, thumbnailIncluded });
+    res.json({ success: true, messageId: sent?.key?.id, thumbnailIncluded, documentMetadataFields });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message });
   }
@@ -1401,6 +1436,7 @@ export {
   isIgnoredChat,
   decodeOptionalJpegThumbnail,
   buildSendMediaPayload,
+  buildSocketConfig,
   setBridgeTestSocket,
   app,
 };

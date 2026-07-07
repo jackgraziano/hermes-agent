@@ -121,12 +121,20 @@ function testDocumentMediaPayloadSupportsOptionalJpegThumbnailDataUrl() {
     caption: 'ECENS 6z',
     fileName: 'ecens-6z.pdf',
     thumbnailDataUrl: `data:image/jpeg;base64,${thumbnail.toString('base64')}`,
+    title: 'ECENS 6z',
+    pageCount: 31,
+    thumbnailWidth: 480,
+    thumbnailHeight: 600,
   });
 
   assert.equal(Buffer.isBuffer(payload.document), true);
   assert.equal(payload.fileName, 'ecens-6z.pdf');
   assert.equal(payload.caption, 'ECENS 6z');
   assert.equal(payload.mimetype, 'application/pdf');
+  assert.equal(payload.title, 'ECENS 6z');
+  assert.equal(payload.pageCount, 31);
+  assert.equal(payload.thumbnailWidth, 480);
+  assert.equal(payload.thumbnailHeight, 600);
   assert.equal(Buffer.isBuffer(payload.jpegThumbnail), true);
   assert.deepEqual(payload.jpegThumbnail, thumbnail);
 }
@@ -143,6 +151,27 @@ function testDocumentMediaPayloadWithoutThumbnailIsUnchanged() {
 
   assert.equal(Object.prototype.hasOwnProperty.call(payload, 'jpegThumbnail'), false);
   assert.deepEqual(Object.keys(payload).sort(), ['caption', 'document', 'fileName', 'mimetype'].sort());
+}
+
+function testZipDocumentWithoutThumbnailStillWorks() {
+  const zipPath = join(tmpdir(), `hermes-doc-${process.pid}.zip`);
+  writeFileSync(zipPath, Buffer.from('PK\x03\x04 test zip\n'));
+  const payload = bridge.buildSendMediaPayload({
+    filePath: zipPath,
+    mediaType: 'document',
+    caption: 'Arquivos',
+    fileName: 'arquivos.zip',
+  });
+
+  assert.equal(Buffer.isBuffer(payload.document), true);
+  assert.equal(payload.fileName, 'arquivos.zip');
+  assert.equal(payload.caption, 'Arquivos');
+  assert.equal(payload.mimetype, 'application/octet-stream');
+  assert.equal(Object.prototype.hasOwnProperty.call(payload, 'jpegThumbnail'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(payload, 'title'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(payload, 'pageCount'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(payload, 'thumbnailWidth'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(payload, 'thumbnailHeight'), false);
 }
 
 function testDocumentMediaPayloadSupportsRawJpegThumbnailBase64() {
@@ -215,6 +244,10 @@ async function testSendMediaEndpointSendsSingleDocumentPayloadWithJpegThumbnail(
         caption: 'ECENS 6z',
         fileName: 'ecens-6z.pdf',
         thumbnailDataUrl: `data:image/jpeg;base64,${thumbnail.toString('base64')}`,
+        title: 'ECENS 6z',
+        pageCount: 31,
+        thumbnailWidth: 480,
+        thumbnailHeight: 600,
       }),
     });
     const body = await response.json();
@@ -223,14 +256,58 @@ async function testSendMediaEndpointSendsSingleDocumentPayloadWithJpegThumbnail(
     assert.equal(body.success, true);
     assert.equal(body.messageId, 'sent-doc-with-thumb');
     assert.equal(body.thumbnailIncluded, true);
+    assert.deepEqual(body.documentMetadataFields.sort(), ['pageCount', 'thumbnailHeight', 'thumbnailWidth', 'title'].sort());
     assert.equal(sentPayloads.length, 1, 'must send exactly one WhatsApp message');
     assert.equal(sentPayloads[0].chatId, '120363example@g.us');
     assert.equal(Buffer.isBuffer(sentPayloads[0].payload.document), true);
     assert.equal(sentPayloads[0].payload.fileName, 'ecens-6z.pdf');
     assert.equal(sentPayloads[0].payload.caption, 'ECENS 6z');
     assert.equal(sentPayloads[0].payload.mimetype, 'application/pdf');
+    assert.equal(sentPayloads[0].payload.title, 'ECENS 6z');
+    assert.equal(sentPayloads[0].payload.pageCount, 31);
+    assert.equal(sentPayloads[0].payload.thumbnailWidth, 480);
+    assert.equal(sentPayloads[0].payload.thumbnailHeight, 600);
     assert.deepEqual(sentPayloads[0].payload.jpegThumbnail, thumbnail);
     assert.equal(Object.prototype.hasOwnProperty.call(sentPayloads[0].payload, 'image'), false);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+function testSocketConfigEnablesHighQualityLinkPreview() {
+  const config = bridge.buildSocketConfig({ state: { creds: {}, keys: {} }, version: [2, 3000, 0] });
+  assert.equal(config.generateHighQualityLinkPreview, true);
+}
+
+async function testTextUrlSendUsesBaileysPreviewWithoutManualLinkPreview() {
+  const sentPayloads = [];
+  bridge.setBridgeTestSocket({
+    sendMessage: async (chatId, payload) => {
+      sentPayloads.push({ chatId, payload });
+      return { key: { id: 'sent-url-text' } };
+    },
+  });
+
+  const server = bridge.app.listen(0, '127.0.0.1');
+  try {
+    await new Promise(resolve => server.once('listening', resolve));
+    const { port } = server.address();
+    const response = await fetch(`http://127.0.0.1:${port}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: `127.0.0.1:${port}` },
+      body: JSON.stringify({
+        chatId: '120363example@g.us',
+        message: 'Veja https://teko.com.br',
+      }),
+    });
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(body.success, true);
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(sentPayloads[0].payload.text.includes('https://teko.com.br'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(sentPayloads[0].payload, 'linkPreview'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(sentPayloads[0].payload, 'jpegThumbnail'), false);
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
@@ -244,8 +321,11 @@ testForwardRulesLoad();
 testIgnoredChatsLoad();
 testDocumentMediaPayloadSupportsOptionalJpegThumbnailDataUrl();
 testDocumentMediaPayloadWithoutThumbnailIsUnchanged();
+testZipDocumentWithoutThumbnailStillWorks();
 testDocumentMediaPayloadSupportsRawJpegThumbnailBase64();
 testDocumentMediaPayloadRejectsNonJpegThumbnail();
 testDocumentMediaPayloadRejectsOversizedThumbnail();
 await testSendMediaEndpointSendsSingleDocumentPayloadWithJpegThumbnail();
+testSocketConfigEnablesHighQualityLinkPreview();
+await testTextUrlSendUsesBaileysPreviewWithoutManualLinkPreview();
 console.log('whatsapp media-group confirmation tests OK');
