@@ -19,16 +19,17 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser, proto } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
 import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
 import { fileURLToPath } from 'url';
-import { randomBytes, createHash } from 'crypto';
+import { randomBytes, createHash, createHmac } from 'crypto';
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
+import { createRetryMessageStore } from './retry_store.js';
 import qrcode from 'qrcode-terminal';
 import { matchesAllowedUser, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
@@ -122,6 +123,21 @@ const CHUNK_DELAY_MS = parseInt(process.env.WHATSAPP_CHUNK_DELAY_MS || '300', 10
 // which pins the bridge's HTTP handler until the upstream aiohttp timeout
 // fires. Fail fast instead so the gateway can surface a real error and retry.
 const SEND_TIMEOUT_MS = parseInt(process.env.WHATSAPP_SEND_TIMEOUT_MS || '60000', 10);
+
+const RETRY_STORE_PATH = process.env.HERMES_WHATSAPP_RETRY_STORE_PATH
+  || path.join(path.dirname(SESSION_DIR), 'retry-message-store.json');
+const retryMessageStore = createRetryMessageStore(RETRY_STORE_PATH, {
+  retentionMs: parseInt(process.env.HERMES_WHATSAPP_RETRY_STORE_RETENTION_MS || String(14 * 24 * 60 * 60 * 1000), 10),
+  maxEntries: parseInt(process.env.HERMES_WHATSAPP_RETRY_STORE_MAX_ENTRIES || '5000', 10),
+  logger: (event, fields = {}) => emitBridgeEvent({ event, ...fields }),
+});
+
+const CALLBACK_URL = String(process.env.HERMES_WHATSAPP_CALLBACK_URL || '').trim();
+const CALLBACK_SECRET = String(process.env.HERMES_WHATSAPP_CALLBACK_SECRET || '').trim();
+const CALLBACK_SPOOL_DIR = process.env.HERMES_WHATSAPP_CALLBACK_SPOOL_DIR
+  || path.join(path.dirname(SESSION_DIR), 'callback-spool');
+const CALLBACK_TIMEOUT_MS = parseInt(process.env.HERMES_WHATSAPP_CALLBACK_TIMEOUT_MS || '8000', 10);
+
 
 // --- Send queue: serialise all sock.sendMessage() calls across concurrent
 //     HTTP handlers so a single Baileys socket never has overlapping sends.
@@ -221,6 +237,134 @@ function emitDebugEvent(payload) {
   try {
     console.log(JSON.stringify({ event: 'debug', ...payload }));
   } catch {}
+}
+
+
+function emitBridgeEvent(payload) {
+  try {
+    console.log(JSON.stringify({ ts: Date.now(), ...payload }));
+  } catch {}
+}
+
+function messageTypeOf(message) {
+  if (!message || typeof message !== 'object') return null;
+  return Object.keys(message).find(k => message[k] !== undefined && message[k] !== null) || null;
+}
+
+function validateOutboundPayload(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (typeof payload.text === 'string') return payload.text.trim().length > 0;
+  if (typeof payload.conversation === 'string') return payload.conversation.trim().length > 0;
+  return Object.entries(payload).some(([key, value]) => key !== 'caption' && key !== 'contextInfo' && value !== undefined && value !== null && value !== '');
+}
+
+async function storeOutboundMessageForRetry(sent, fallbackPayload = null, callback = null) {
+  const remoteJid = sent?.key?.remoteJid;
+  const messageId = sent?.key?.id;
+  const message = sent?.message || fallbackPayload;
+  if (!remoteJid || !messageId || !message || !validateOutboundPayload(message)) return false;
+  try {
+    const protobufBase64 = Buffer.from(proto.Message.encode(message).finish()).toString('base64');
+    await retryMessageStore.set(remoteJid, messageId, protobufBase64, { messageType: messageTypeOf(message), callback });
+    emitBridgeEvent({ event: 'retry_store_saved', messageId, chatId: redactWhatsAppId(remoteJid), messageType: messageTypeOf(message) });
+    return true;
+  } catch (err) {
+    emitBridgeEvent({ event: 'retry_store_save_failed', messageId, chatId: redactWhatsAppId(remoteJid), error: err?.message || String(err) });
+    return false;
+  }
+}
+
+async function getStoredMessageForRetry(key) {
+  const remoteJid = key?.remoteJid;
+  const messageId = key?.id;
+  emitBridgeEvent({ event: 'retry_requested', messageId, chatId: redactWhatsAppId(remoteJid) });
+  if (!remoteJid || !messageId) return undefined;
+  const entry = await retryMessageStore.get(remoteJid, messageId);
+  if (!entry?.protobufBase64) {
+    emitBridgeEvent({ event: 'retry_store_miss', messageId, chatId: redactWhatsAppId(remoteJid) });
+    return undefined;
+  }
+  try {
+    const decoded = proto.Message.decode(Buffer.from(entry.protobufBase64, 'base64'));
+    emitBridgeEvent({ event: 'retry_store_hit', messageId, chatId: redactWhatsAppId(remoteJid), messageType: messageTypeOf(decoded) });
+    return decoded;
+  } catch (err) {
+    emitBridgeEvent({ event: 'retry_store_decode_failed', messageId, chatId: redactWhatsAppId(remoteJid), error: err?.message || String(err) });
+    return undefined;
+  }
+}
+
+function signCallbackPayload(rawBody, timestamp, secret = CALLBACK_SECRET) {
+  return 'sha256=' + createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest('hex');
+}
+
+async function postJsonWithTimeout(url, body, headers, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { method: 'POST', headers, body, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function deliverHermesCallback(payload) {
+  if (!CALLBACK_URL || !CALLBACK_SECRET) return false;
+  const rawBody = JSON.stringify(payload);
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = signCallbackPayload(rawBody, timestamp);
+  const spoolName = `${Date.now()}-${randomBytes(6).toString('hex')}.json`;
+  const spoolPath = path.join(CALLBACK_SPOOL_DIR, spoolName);
+  try { mkdirSync(CALLBACK_SPOOL_DIR, { recursive: true, mode: 0o700 }); } catch {}
+  try { await import('fs/promises').then(fs => fs.writeFile(spoolPath, rawBody, { mode: 0o600 })); } catch {}
+  try {
+    const response = await postJsonWithTimeout(CALLBACK_URL, rawBody, {
+      'Content-Type': 'application/json',
+      'X-Hermes-Timestamp': timestamp,
+      'X-Hermes-Signature': signature,
+    }, CALLBACK_TIMEOUT_MS);
+    if (!response.ok) throw new Error(`callback HTTP ${response.status}`);
+    try { unlinkSync(spoolPath); } catch {}
+    emitBridgeEvent({ event: 'callback_delivered', status: payload.status, messageId: payload.external_message_id });
+    return true;
+  } catch (err) {
+    emitBridgeEvent({ event: 'callback_spooled', status: payload.status, messageId: payload.external_message_id, error: err?.message || String(err), spoolPath });
+    return false;
+  }
+}
+
+async function callbackPayloadFromAsyncError(updateLike) {
+  const key = updateLike?.key || updateLike?.message?.key || {};
+  const messageId = key?.id || updateLike?.id || updateLike?.messageId;
+  const remoteJid = key?.remoteJid || updateLike?.remoteJid || updateLike?.chatId;
+  const error = updateLike?.error || updateLike?.update?.error || updateLike?.receipt?.error || updateLike?.status;
+  const text = JSON.stringify(error || updateLike || {});
+  const code = error?.output?.statusCode || error?.statusCode || error?.code || updateLike?.statusCode;
+  const isSmax479 = Number(code) === 479 || /smax-invalid|\b479\b/i.test(text);
+  if (!messageId || !isSmax479) return null;
+  const entry = remoteJid ? await retryMessageStore.get(remoteJid, messageId) : null;
+  const callback = entry?.callback && typeof entry.callback === 'object' ? entry.callback : {};
+  const correlation = String(callback.correlation_id || callback.delivery_id || callback.artifact_id || updateLike?.delivery_id || updateLike?.deliveryId || '').trim();
+  return {
+    delivery_id: correlation || messageId,
+    artifact_id: callback.artifact_id || undefined,
+    external_message_id: messageId,
+    provider_message_id: messageId,
+    status: 'failed',
+    retryable: false,
+    error_type: 'smax_invalid_479',
+    error_message: 'WhatsApp reported asynchronous smax-invalid 479 for a message already accepted by the bridge.',
+    occurred_at: new Date().toISOString(),
+    remote_jid: remoteJid,
+  };
+}
+
+async function handleAsyncProviderUpdate(updateLike) {
+  const payload = await callbackPayloadFromAsyncError(updateLike);
+  if (!payload) return false;
+  emitBridgeEvent({ event: 'smax_invalid', messageId: payload.external_message_id, chatId: redactWhatsAppId(updateLike?.key?.remoteJid || updateLike?.remoteJid || '') });
+  await deliverHermesCallback(payload);
+  return true;
 }
 
 function getMessageContent(msg) {
@@ -408,9 +552,7 @@ async function startSocket() {
     // Required for Baileys 7.x: without this, incoming messages that need
     // E2EE session re-establishment are silently dropped (msg.message === null)
     getMessage: async (key) => {
-      // We don't maintain a message store, so return a placeholder.
-      // This is enough for Baileys to complete the retry handshake.
-      return { conversation: '' };
+      return getStoredMessageForRetry(key);
     },
   });
 
@@ -475,6 +617,7 @@ async function startSocket() {
 
   sock.ev.on('messages.update', async (updates) => {
     for (const { key, update } of updates || []) {
+      await handleAsyncProviderUpdate({ key, update });
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
       const pollCreation = messageStore.get(pollCreationId);
@@ -521,6 +664,13 @@ async function startSocket() {
         aggregation,
       });
       enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation });
+    }
+  });
+
+
+  sock.ev.on('message-receipt.update', async (updates) => {
+    for (const update of updates || []) {
+      await handleAsyncProviderUpdate(update);
     }
   });
 
@@ -820,7 +970,7 @@ app.post('/send', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, message, replyTo } = req.body;
+  const { chatId, message, replyTo, callback } = req.body;
   if (!chatId || !message) {
     return res.status(400).json({ error: 'chatId and message are required' });
   }
@@ -836,7 +986,8 @@ app.post('/send', async (req, res) => {
       });
       const sent = await sendWithTimeout(chatId, payload, options);
       trackSentMessageId(sent);
-      messageStore.remember(sent);
+      rememberSentMessage(sent, payload);
+      await storeOutboundMessageForRetry(sent, payload, callback);
       if (sent?.key?.id) messageIds.push(sent.key.id);
       if (chunks.length > 1 && i < chunks.length - 1) {
         await sleep(CHUNK_DELAY_MS);
@@ -859,7 +1010,7 @@ app.post('/edit', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, messageId, message } = req.body;
+  const { chatId, messageId, message, callback } = req.body;
   if (!chatId || !messageId || !message) {
     return res.status(400).json({ error: 'chatId, messageId, and message are required' });
   }
@@ -874,6 +1025,7 @@ app.post('/edit', async (req, res) => {
       for (let i = 1; i < chunks.length; i += 1) {
         const sent = await sendWithTimeout(chatId, { text: chunks[i] });
         trackSentMessageId(sent);
+        await storeOutboundMessageForRetry(sent, { text: chunks[i] }, callback);
         if (sent?.key?.id) messageIds.push(sent.key.id);
         if (i < chunks.length - 1) {
           await sleep(CHUNK_DELAY_MS);
@@ -893,7 +1045,7 @@ app.post('/send-media', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, filePath, mediaType, caption, fileName } = req.body;
+  const { chatId, filePath, mediaType, caption, fileName, callback } = req.body;
   if (!chatId || !filePath) {
     return res.status(400).json({ error: 'chatId and filePath are required' });
   }
@@ -979,7 +1131,8 @@ app.post('/send-media', async (req, res) => {
 
     const sent = await sendWithTimeout(chatId, msgPayload);
     trackSentMessageId(sent);
-    messageStore.remember(sent);
+    rememberSentMessage(sent, msgPayload);
+    await storeOutboundMessageForRetry(sent, msgPayload, callback);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -994,7 +1147,7 @@ app.post('/send-poll', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, question, options, selectableCount } = req.body;
+  const { chatId, question, options, selectableCount, callback } = req.body;
   if (!chatId || !question || !Array.isArray(options)) {
     return res.status(400).json({ error: 'chatId, question, and options are required' });
   }
@@ -1004,6 +1157,7 @@ app.post('/send-poll', async (req, res) => {
     const sent = await sendWithTimeout(chatId, payload);
     trackSentMessageId(sent);
     rememberSentMessage(sent, payload);
+    await storeOutboundMessageForRetry(sent, payload, callback);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -1016,7 +1170,7 @@ app.post('/send-location', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, latitude, longitude, name, address } = req.body;
+  const { chatId, latitude, longitude, name, address, callback } = req.body;
   if (!chatId || latitude === undefined || longitude === undefined) {
     return res.status(400).json({ error: 'chatId, latitude, and longitude are required' });
   }
@@ -1025,7 +1179,8 @@ app.post('/send-location', async (req, res) => {
     const payload = buildLocationPayload({ latitude, longitude, name, address });
     const sent = await sendWithTimeout(chatId, payload);
     trackSentMessageId(sent);
-    messageStore.remember(sent);
+    rememberSentMessage(sent, payload);
+    await storeOutboundMessageForRetry(sent, payload, callback);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -1109,8 +1264,25 @@ app.get('/health', (req, res) => {
   });
 });
 
+
+if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
+  Object.assign(globalThis, {
+    __hermesWhatsAppBridgeTest: {
+      storeOutboundMessageForRetry,
+      getStoredMessageForRetry,
+      validateOutboundPayload,
+      callbackPayloadFromAsyncError,
+      handleAsyncProviderUpdate,
+      signCallbackPayload,
+      retryMessageStore,
+    },
+  });
+}
+
 // Start
-if (PAIR_ONLY) {
+if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
+  // Test mode: expose helpers without connecting to WhatsApp or binding HTTP.
+} else if (PAIR_ONLY) {
   // Pair-only mode: just connect, show QR, save creds, exit. No HTTP server.
   if (PAIR_JSON) {
     emitPairEvent({ event: 'started', session: SESSION_DIR });
