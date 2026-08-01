@@ -18,12 +18,12 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, generateWAMessage, generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, generateWAMessage, generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, unlinkSync, chmodSync, renameSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { randomBytes, createHash } from 'crypto';
 import { execSync } from 'child_process';
@@ -92,6 +92,10 @@ const FORWARD_RULES_FILE = process.env.WHATSAPP_FORWARD_RULES_FILE
 const IGNORE_CHATS_FILE = process.env.WHATSAPP_IGNORE_CHATS_FILE
   || path.join(path.dirname(SESSION_DIR), 'ignore-chat-ids.json');
 const FORWARD_RULE_DELAY_MS = parseInt(process.env.WHATSAPP_FORWARD_RULE_DELAY_MS || '250', 10);
+const RETRY_STORE_RETENTION_MS = parseInt(process.env.WHATSAPP_RETRY_STORE_RETENTION_MS || String(14 * 24 * 60 * 60 * 1000), 10);
+const RETRY_STORE_MAX_ENTRIES = parseInt(process.env.WHATSAPP_RETRY_STORE_MAX_ENTRIES || '5000', 10);
+const RETRY_STORE_FILE = process.env.WHATSAPP_RETRY_STORE_FILE
+  || path.join(path.dirname(SESSION_DIR), 'retry-message-store.json');
 const BRIDGE_TEST_MODE = process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1';
 
 // --- Send queue: serialise all sock.sendMessage() calls across concurrent
@@ -112,6 +116,13 @@ function sleep(ms) {
 }
 
 function sendMessageRawWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
+  validateOutboundPayload(chatId, payload);
+  logBridgeEvent('outbound_send', {
+    messageId: null,
+    target: chatId,
+    messageType: messageTypeFromPayload(payload),
+    timestamp: Date.now(),
+  });
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(
@@ -120,10 +131,36 @@ function sendMessageRawWithTimeout(chatId, payload, options = {}, timeoutMs = SE
     );
   });
   return Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
+    .then((sent) => {
+      trackSentMessageId(sent);
+      if (sent?.key?.id && sent?.message) {
+        storeOutboundMessageForRetry(sent.key.remoteJid || chatId, sent.key.id, sent.message, {
+          messageType: messageTypeFromProto(sent.message),
+        });
+      }
+      logBridgeEvent('server_ack', {
+        messageId: sent?.key?.id || null,
+        target: sent?.key?.remoteJid || chatId,
+        messageType: messageTypeFromProto(sent?.message) || messageTypeFromPayload(payload),
+        timestamp: Date.now(),
+      });
+      return sent;
+    })
     .finally(() => clearTimeout(timer));
 }
 
 function relayMessageRawWithTimeout(chatId, message, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
+  validateRelayMessage(chatId, message);
+  const messageId = options?.messageId || null;
+  if (messageId) {
+    storeOutboundMessageForRetry(chatId, messageId, message, { messageType: messageTypeFromProto(message) });
+  }
+  logBridgeEvent('retry_relay', {
+    messageId,
+    target: chatId,
+    messageType: messageTypeFromProto(message),
+    timestamp: Date.now(),
+  });
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(
@@ -213,6 +250,17 @@ async function copyMessageWithPrefix(rule, msg) {
     return sent;
   };
 
+  const skipUnsupported = (reason) => {
+    logBridgeEvent('forward-rule-copy-skipped', {
+      reason,
+      sourceChatId: msg.key.remoteJid,
+      targetChatId: rule.targetChatId,
+      sourceMessageId: msg.key.id,
+      messageTypes: Object.keys(source || {}),
+    });
+    return null;
+  };
+
   if (source.conversation) {
     return sendWithTimeout(rule.targetChatId, { text: textWithPrefix(source.conversation) });
   }
@@ -237,7 +285,7 @@ async function copyMessageWithPrefix(rule, msg) {
         sourceMessageId: msg.key.id,
         error: err.message,
       });
-      return sendTextThenForward('image_copy_failed');
+      return null;
     }
   }
 
@@ -258,7 +306,7 @@ async function copyMessageWithPrefix(rule, msg) {
         sourceMessageId: msg.key.id,
         error: err.message,
       });
-      return sendTextThenForward('video_copy_failed');
+      return null;
     }
   }
 
@@ -279,14 +327,14 @@ async function copyMessageWithPrefix(rule, msg) {
         sourceMessageId: msg.key.id,
         error: err.message,
       });
-      return sendTextThenForward('document_copy_failed');
+      return null;
     }
   }
 
-  // WhatsApp audio/sticker/contact/reaction messages do not support an added
-  // caption in the same bubble. Preserve "all messages" semantics by sending
-  // the attribution note, then forwarding the original message unchanged.
-  return sendTextThenForward('unsupported_same_bubble_message_type');
+  // WhatsApp audio/sticker/contact/reaction/protocol messages do not support an
+  // added caption in the same bubble. Native fallback forwarding can render as
+  // an empty/blank message in the destination, so skip these instead.
+  return skipUnsupported('unsupported_same_bubble_message_type');
 }
 
 async function forwardMessageByRules(msg, chatId) {
@@ -300,6 +348,7 @@ async function forwardMessageByRules(msg, chatId) {
       const sent = (rule.mode === 'copy_with_prefix' || rule.prefix)
         ? await copyMessageWithPrefix(rule, msg)
         : await sendWithTimeout(rule.targetChatId, { forward: msg, force: true });
+      if (!sent) continue;
       trackSentMessageId(sent);
       logBridgeEvent('forward-rule-forwarded', {
         sourceChatId: chatId,
@@ -361,13 +410,176 @@ function trackSentMessageId(sent) {
   }
 }
 
+
+function retryStorePath() {
+  return RETRY_STORE_FILE;
+}
+
+function retryStoreKey(remoteJid, messageId) {
+  return `${String(remoteJid || '')}|${String(messageId || '')}`;
+}
+
+function messageTypeFromProto(message) {
+  const content = getMessageContent(message) || message;
+  if (!content || typeof content !== 'object') return '';
+  if (content.conversation || content.extendedTextMessage) return 'text';
+  if (content.imageMessage) return 'image';
+  if (content.documentMessage) return 'document';
+  if (content.videoMessage) return 'video';
+  if (content.audioMessage) return 'audio';
+  if (content.stickerMessage) return 'sticker';
+  if (content.albumMessage) return 'album';
+  const keys = Object.keys(content).filter(k => content[k] !== undefined && content[k] !== null);
+  return keys[0] || '';
+}
+
+function messageTypeFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  if (payload.text || payload.conversation) return 'text';
+  if (payload.image) return 'image';
+  if (payload.document) return 'document';
+  if (payload.video) return 'video';
+  if (payload.audio) return 'audio';
+  if (payload.sticker) return 'sticker';
+  if (payload.forward) return 'forward';
+  return Object.keys(payload).find(k => payload[k] !== undefined && payload[k] !== null) || '';
+}
+
+function bufferLikeHasBytes(value) {
+  if (!value) return false;
+  if (Buffer.isBuffer(value)) return value.length > 0;
+  if (value instanceof Uint8Array) return value.byteLength > 0;
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function protoHasUsefulContent(message) {
+  const content = getMessageContent(message) || message;
+  if (!content || typeof content !== 'object') return false;
+  if (typeof content.conversation === 'string') return content.conversation.trim().length > 0;
+  if (content.extendedTextMessage) return String(content.extendedTextMessage.text || '').trim().length > 0;
+  if (content.imageMessage) return true;
+  if (content.videoMessage) return true;
+  if (content.audioMessage) return true;
+  if (content.stickerMessage) return true;
+  if (content.albumMessage) return true;
+  if (content.documentMessage) {
+    const doc = content.documentMessage;
+    return !!(doc.url || doc.directPath || doc.mediaKey || doc.fileSha256 || doc.fileName || doc.title || doc.mimetype);
+  }
+  return Object.keys(content).some(k => content[k] && typeof content[k] === 'object');
+}
+
+function validateOutboundPayload(chatId, payload) {
+  const messageType = messageTypeFromPayload(payload);
+  let ok = false;
+  if (payload && typeof payload === 'object') {
+    if (typeof payload.text === 'string') ok = payload.text.trim().length > 0;
+    else if (typeof payload.conversation === 'string') ok = payload.conversation.trim().length > 0;
+    else if (payload.image) ok = bufferLikeHasBytes(payload.image);
+    else if (payload.video) ok = bufferLikeHasBytes(payload.video);
+    else if (payload.audio) ok = bufferLikeHasBytes(payload.audio);
+    else if (payload.sticker) ok = bufferLikeHasBytes(payload.sticker);
+    else if (payload.document) ok = bufferLikeHasBytes(payload.document) && String(payload.mimetype || '').trim().length > 0;
+    else if (payload.forward) ok = protoHasUsefulContent(payload.forward?.message || payload.forward);
+  }
+  if (!ok) {
+    logBridgeEvent('outbound_rejected_empty', { messageId: null, target: chatId, messageType, timestamp: Date.now() });
+    const err = new Error('empty outbound message rejected');
+    err.statusCode = 422;
+    throw err;
+  }
+  return true;
+}
+
+function validateRelayMessage(chatId, message) {
+  if (!protoHasUsefulContent(message)) {
+    logBridgeEvent('outbound_rejected_empty', { messageId: null, target: chatId, messageType: messageTypeFromProto(message), timestamp: Date.now() });
+    const err = new Error('empty outbound relay message rejected');
+    err.statusCode = 422;
+    throw err;
+  }
+  return true;
+}
+
+function readRetryStore() {
+  try {
+    if (!existsSync(RETRY_STORE_FILE)) return { version: 1, entries: {} };
+    const parsed = JSON.parse(readFileSync(RETRY_STORE_FILE, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+      return { version: 1, entries: {} };
+    }
+    return parsed;
+  } catch (err) {
+    logBridgeEvent('retry_store_decode_failed', { messageId: null, target: null, messageType: null, timestamp: Date.now(), error: err.message });
+    return { version: 1, entries: {} };
+  }
+}
+
+function pruneRetryStore(store, now = Date.now()) {
+  const entries = Object.entries(store.entries || {})
+    .filter(([, entry]) => entry && Number(entry.createdAt || 0) >= now - RETRY_STORE_RETENTION_MS)
+    .sort((a, b) => Number(b[1].createdAt || 0) - Number(a[1].createdAt || 0))
+    .slice(0, RETRY_STORE_MAX_ENTRIES);
+  store.entries = Object.fromEntries(entries);
+  return store;
+}
+
+function writeRetryStore(store) {
+  mkdirSync(path.dirname(RETRY_STORE_FILE), { recursive: true });
+  const tmp = `${RETRY_STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(pruneRetryStore(store), null, 2), { mode: 0o600 });
+  try { chmodSync(tmp, 0o600); } catch {}
+  renameSync(tmp, RETRY_STORE_FILE);
+  try { chmodSync(RETRY_STORE_FILE, 0o600); } catch {}
+}
+
+function storeOutboundMessageForRetry(remoteJid, messageId, message, extra = {}) {
+  if (!remoteJid || !messageId || !protoHasUsefulContent(message)) return false;
+  try {
+    const encoded = Buffer.from(proto.Message.encode(proto.Message.fromObject(message)).finish()).toString('base64');
+    const store = readRetryStore();
+    store.entries[retryStoreKey(remoteJid, messageId)] = {
+      remoteJid: String(remoteJid),
+      messageId: String(messageId),
+      messageType: extra.messageType || messageTypeFromProto(message),
+      createdAt: Date.now(),
+      protobufBase64: encoded,
+    };
+    writeRetryStore(store);
+    return true;
+  } catch (err) {
+    logBridgeEvent('retry_store_write_failed', { messageId, target: remoteJid, messageType: messageTypeFromProto(message), timestamp: Date.now(), error: err.message });
+    return false;
+  }
+}
+
+function getStoredMessageForRetry(remoteJid, messageId, extra = {}) {
+  const store = readRetryStore();
+  const entry = store.entries?.[retryStoreKey(remoteJid, messageId)];
+  const participant = extra.participant || null;
+  const retryCount = extra.retryCount ?? null;
+  if (!entry) {
+    logBridgeEvent('retry_store_miss', { messageId, target: remoteJid, messageType: null, participant, retryCount, timestamp: Date.now() });
+    return undefined;
+  }
+  try {
+    const decoded = proto.Message.decode(Buffer.from(entry.protobufBase64, 'base64'));
+    if (!protoHasUsefulContent(decoded)) throw new Error('stored retry message has no useful content');
+    logBridgeEvent('retry_store_hit', { messageId, target: remoteJid, messageType: entry.messageType || messageTypeFromProto(decoded), participant, retryCount, timestamp: Date.now() });
+    return decoded;
+  } catch (err) {
+    logBridgeEvent('retry_store_decode_failed', { messageId, target: remoteJid, messageType: entry.messageType || null, participant, retryCount, timestamp: Date.now(), error: err.message });
+    return undefined;
+  }
+}
+
 function normalizeWhatsAppId(value) {
   if (!value) return '';
   return String(value).replace(':', '@');
 }
 
 function getMessageContent(msg) {
-  const content = msg?.message || {};
+  const content = msg?.message || msg || {};
   if (content.ephemeralMessage?.message) return content.ephemeralMessage.message;
   if (content.viewOnceMessage?.message) return content.viewOnceMessage.message;
   if (content.viewOnceMessageV2?.message) return content.viewOnceMessageV2.message;
@@ -422,13 +634,20 @@ const MAX_RECENT_IDS = 50;
 const latestMessageConfirmations = new Map();
 const pendingMessageConfirmations = new Map();
 
+const bridgeEventsForTest = [];
+
 function logBridgeEvent(event, fields = {}) {
+  const normalized = { event, messageId: fields.messageId ?? fields.id ?? null, target: fields.target ?? fields.chatId ?? null, messageType: fields.messageType ?? null, timestamp: fields.timestamp ?? fields.at ?? Date.now(), participant: fields.participant ?? fields.userJid ?? null, ...fields };
+  if (BRIDGE_TEST_MODE) bridgeEventsForTest.push(normalized);
   try {
     console.log(`[bridge] ${event}`, JSON.stringify(fields));
   } catch {
     console.log(`[bridge] ${event}`);
   }
 }
+
+function getBridgeEventsForTest() { return bridgeEventsForTest.slice(); }
+function resetBridgeEventsForTest() { bridgeEventsForTest.splice(0, bridgeEventsForTest.length); }
 
 function confirmationIsPositive(evidence) {
   if (!evidence) return false;
@@ -447,6 +666,36 @@ function noteMessageConfirmation(messageId, evidence = {}) {
     latestMessageConfirmations.delete(first);
   }
 
+  if (event.source === 'message-receipt.update') {
+    logBridgeEvent('message_receipt', {
+      messageId: normalized,
+      target: event.chatId,
+      messageType: null,
+      participant: event.userJid,
+      timestamp: event.at,
+      receiptTimestamp: event.receiptTimestamp,
+      readTimestamp: event.readTimestamp,
+    });
+  } else if (String(event.error || '') === '479') {
+    logBridgeEvent('smax_invalid', {
+      messageId: normalized,
+      target: event.chatId,
+      messageType: null,
+      participant: event.participant || event.userJid || null,
+      timestamp: event.at,
+      status: event.status,
+      error: event.error,
+    });
+  } else if (confirmationIsPositive(event)) {
+    logBridgeEvent('server_ack', {
+      messageId: normalized,
+      target: event.chatId,
+      messageType: null,
+      participant: event.participant || event.userJid || null,
+      timestamp: event.at,
+      status: event.status,
+    });
+  }
   logBridgeEvent('message-confirmation', event);
 
   const waiters = pendingMessageConfirmations.get(normalized);
@@ -563,19 +812,37 @@ function buildSocketConfig({ state, version }) {
     // Let Baileys request the official high-quality URL preview from the
     // paired phone. Do not construct manual linkPreview payloads in /send.
     generateHighQualityLinkPreview: true,
-    // Required for Baileys 7.x: without this, incoming messages that need
-    // E2EE session re-establishment are silently dropped (msg.message === null)
-    getMessage: async (_key) => {
-      // We don't maintain a message store, so return a placeholder.
-      // This is enough for Baileys to complete the retry handshake.
-      return { conversation: '' };
+    // Required for Baileys 7.x retry handshakes. Return only the original
+    // proto.IMessage from the persistent retry store. On miss, fail closed with
+    // undefined; never synthesize a blank `{ conversation: '' }` placeholder.
+    getMessage: async (key = {}) => {
+      const remoteJid = key.remoteJid || key.chatId || '';
+      const messageId = key.id || key.messageId || '';
+      const participant = key.participant || key.userJid || null;
+      const retryCount = key.retryCount ?? key.retry_count ?? null;
+      logBridgeEvent('retry_requested', { messageId, target: remoteJid, messageType: null, participant, retryCount, timestamp: Date.now() });
+      const stored = getStoredMessageForRetry(remoteJid, messageId, { participant, retryCount });
+      if (!stored) {
+        logBridgeEvent('retry_message_missing', { messageId, target: remoteJid, messageType: null, participant, retryCount, timestamp: Date.now() });
+        return undefined;
+      }
+      return stored;
     },
   };
 }
 
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  let version;
+  try {
+    const waWeb = await fetchLatestWaWebVersion();
+    version = waWeb.version;
+    console.log(`🌐 Using WhatsApp Web version ${version.join('.')} from fetchLatestWaWebVersion()`);
+  } catch (error) {
+    const baileys = await fetchLatestBaileysVersion();
+    version = baileys.version;
+    console.log(`🌐 Using WhatsApp Web version ${version.join('.')} from fetchLatestBaileysVersion fallback`);
+  }
 
   sock = makeWASocket(buildSocketConfig({ state, version }));
 
@@ -927,11 +1194,12 @@ app.post('/send', async (req, res) => {
   }
 
   const { chatId, message, replyTo } = req.body;
-  if (!chatId || !message) {
+  if (!chatId || typeof message !== 'string') {
     return res.status(400).json({ error: 'chatId and message are required' });
   }
 
   try {
+    validateOutboundPayload(chatId, { text: message });
     const chunks = splitLongMessage(formatOutgoingMessage(message));
     const messageIds = [];
     for (let i = 0; i < chunks.length; i += 1) {
@@ -949,7 +1217,7 @@ app.post('/send', async (req, res) => {
       messageIds,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -960,11 +1228,12 @@ app.post('/edit', async (req, res) => {
   }
 
   const { chatId, messageId, message } = req.body;
-  if (!chatId || !messageId || !message) {
+  if (!chatId || !messageId || typeof message !== 'string') {
     return res.status(400).json({ error: 'chatId, messageId, and message are required' });
   }
 
   try {
+    validateOutboundPayload(chatId, { text: message });
     const key = { id: messageId, fromMe: true, remoteJid: chatId };
     const chunks = splitLongMessage(formatOutgoingMessage(message));
     const messageIds = [];
@@ -983,7 +1252,7 @@ app.post('/edit', async (req, res) => {
 
     res.json({ success: true, messageIds });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -1437,6 +1706,15 @@ export {
   decodeOptionalJpegThumbnail,
   buildSendMediaPayload,
   buildSocketConfig,
+  proto,
+  retryStorePath,
+  storeOutboundMessageForRetry,
+  getStoredMessageForRetry,
+  validateOutboundPayload,
+  validateRelayMessage,
+  getBridgeEventsForTest,
+  resetBridgeEventsForTest,
+  copyMessageWithPrefix,
   setBridgeTestSocket,
   app,
 };
