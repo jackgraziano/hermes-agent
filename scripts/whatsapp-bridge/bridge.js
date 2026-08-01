@@ -1045,7 +1045,7 @@ app.post('/send-media', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, filePath, mediaType, caption, fileName, callback } = req.body;
+  const { chatId, filePath, mediaType, caption, fileName, thumbnailDataUrl, title, pageCount, thumbnailWidth, thumbnailHeight, callback } = req.body;
   if (!chatId || !filePath) {
     return res.status(400).json({ error: 'chatId and filePath are required' });
   }
@@ -1083,16 +1083,16 @@ app.post('/send-media', async (req, res) => {
             };
           } catch (gifErr) {
             console.warn('[bridge] gif conversion failed, sending as image/gif:', gifErr.message);
-            msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
+            msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName, thumbnailDataUrl, title, pageCount, thumbnailWidth, thumbnailHeight });
           } finally {
             try { if (tmpGifMp4 && existsSync(tmpGifMp4)) unlinkSync(tmpGifMp4); } catch (_) {}
           }
         } else {
-          msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
+          msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName, thumbnailDataUrl, title, pageCount, thumbnailWidth, thumbnailHeight });
         }
         break;
       case 'video':
-        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
+        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName, thumbnailDataUrl, title, pageCount, thumbnailWidth, thumbnailHeight });
         break;
       case 'audio': {
         // WhatsApp only renders a native voice bubble (ptt) when the file is ogg/opus.
@@ -1125,7 +1125,7 @@ app.post('/send-media', async (req, res) => {
       }
       case 'document':
       default:
-        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: 'document', caption, fileName });
+        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: 'document', caption, fileName, thumbnailDataUrl, title, pageCount, thumbnailWidth, thumbnailHeight });
         break;
     }
 
@@ -1133,7 +1133,14 @@ app.post('/send-media', async (req, res) => {
     trackSentMessageId(sent);
     rememberSentMessage(sent, msgPayload);
     await storeOutboundMessageForRetry(sent, msgPayload, callback);
-    res.json({ success: true, messageId: sent?.key?.id });
+    res.json({
+      success: true,
+      messageId: sent?.key?.id,
+      thumbnailIncluded: Boolean(msgPayload?.jpegThumbnail?.length),
+      documentMetadataFields: Object.entries({ title: msgPayload?.title, pageCount: msgPayload?.pageCount })
+        .filter(([, value]) => value !== undefined && value !== null && value !== '')
+        .map(([key]) => key),
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

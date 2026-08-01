@@ -506,7 +506,13 @@ export function inboundReadReceiptKeys({ key, enabled }) {
   return [key];
 }
 
-export function mediaPayloadForFile({ buffer, filePath, mediaType, caption, fileName }) {
+function dataUrlToBuffer(dataUrl) {
+  const match = /^data:([^;,]+);base64,(.+)$/i.exec(String(dataUrl || '').trim());
+  if (!match) return null;
+  return Buffer.from(match[2], 'base64');
+}
+
+export function mediaPayloadForFile({ buffer, filePath, mediaType, caption, fileName, thumbnailDataUrl, title, pageCount, thumbnailWidth, thumbnailHeight }) {
   const ext = filePath.toLowerCase().split('.').pop();
   const type = mediaType || inferMediaType(ext);
   if (type === 'image' && ext === 'gif') {
@@ -521,11 +527,17 @@ export function mediaPayloadForFile({ buffer, filePath, mediaType, caption, file
     case 'video':
       return { video: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'video/mp4' };
     case 'document':
+      const jpegThumbnail = dataUrlToBuffer(thumbnailDataUrl);
       return {
         document: buffer,
         fileName: fileName || path.basename(filePath),
         caption: caption || undefined,
         mimetype: MIME_MAP[ext] || 'application/octet-stream',
+        jpegThumbnail: jpegThumbnail || undefined,
+        title: title || undefined,
+        pageCount: pageCount ? Number(pageCount) : undefined,
+        thumbnailWidth: thumbnailWidth ? Number(thumbnailWidth) : undefined,
+        thumbnailHeight: thumbnailHeight ? Number(thumbnailHeight) : undefined,
       };
     default:
       return null;
