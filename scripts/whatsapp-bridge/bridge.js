@@ -10,6 +10,7 @@
  *   POST /send           - Send a message { chatId, message, replyTo? }
  *   POST /edit           - Edit a sent message { chatId, messageId, message }
  *   POST /send-media     - Send media natively { chatId, filePath, mediaType?, caption?, fileName? }
+ *   POST /send-location  - Send location pin { chatId, latitude, longitude, name?, address? }
  *   POST /typing         - Send typing indicator { chatId }
  *   GET  /chat/:id       - Get chat info
  *   GET  /health         - Health check
@@ -18,18 +19,33 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, generateWAMessage, generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser, proto } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, unlinkSync, chmodSync, renameSync } from 'fs';
+import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
 import { fileURLToPath } from 'url';
-import { randomBytes, createHash } from 'crypto';
-import { execSync } from 'child_process';
+import { randomBytes, createHash, createHmac } from 'crypto';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
+import { createRetryMessageStore } from './retry_store.js';
 import qrcode from 'qrcode-terminal';
 import { matchesAllowedUser, parseAllowedUsers } from './allowlist.js';
+import { createOutboundIdTracker } from './outbound_ids.js';
+import { classifyOwnerMessageGate } from './owner_message_gate.js';
+import {
+  buildPollPayload,
+  buildLocationPayload,
+  buildTextSendPayload,
+  createBoundedMessageStore,
+  extractBridgeEvent,
+  inboundReadReceiptKeys,
+  inferMediaType,
+  mediaPayloadForFile,
+  pollCreationMessageFromPayload,
+  pollUpdateForAggregation,
+} from './bridge_helpers.js';
 
 // Parse CLI args
 const args = process.argv.slice(2);
@@ -43,6 +59,29 @@ const WHATSAPP_DEBUG =
   process.env &&
   typeof process.env.WHATSAPP_DEBUG === 'string' &&
   ['1', 'true', 'yes', 'on'].includes(process.env.WHATSAPP_DEBUG.toLowerCase());
+
+// Opt-in: when true (and WHATSAPP_MODE === 'bot'), fromMe inbound messages
+// that are NOT echoes of our own /send or /send-media calls are forwarded
+// to the Python adapter with `fromOwner: true`. This lets plugins detect
+// "owner just typed in this customer chat" — needed for handover / sliding
+// TTL flows. Default OFF: existing deployments see no behavior change.
+//
+// Heuristic limitation: we distinguish bot-API-sent from owner-typed by
+// looking up `key.id` in `recentlySentIds` (populated when /send returns).
+// On bridge restart that set is empty, so a few in-flight bot replies may
+// briefly look like owner-typed until they age out. Acceptable; we don't
+// persist the set.
+const FORWARD_OWNER_MESSAGES =
+  typeof process !== 'undefined' &&
+  process.env &&
+  typeof process.env.WHATSAPP_FORWARD_OWNER_MESSAGES === 'string' &&
+  ['1', 'true', 'yes', 'on'].includes(process.env.WHATSAPP_FORWARD_OWNER_MESSAGES.toLowerCase());
+
+const SEND_READ_RECEIPTS =
+  typeof process !== 'undefined' &&
+  process.env &&
+  typeof process.env.WHATSAPP_SEND_READ_RECEIPTS === 'string' &&
+  ['1', 'true', 'yes', 'on'].includes(process.env.WHATSAPP_SEND_READ_RECEIPTS.toLowerCase());
 
 const PORT = parseInt(getArg('port', '3000'), 10);
 const SESSION_DIR = getArg('session', path.join(process.env.HOME || '~', '.hermes', 'whatsapp', 'session'));
@@ -69,7 +108,9 @@ try {
     .slice(0, 16);
 } catch {}
 const PAIR_ONLY = args.includes('--pair-only');
+const PAIR_JSON = args.includes('--pair-json');
 const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
+const WHATSAPP_DM_POLICY = String(process.env.WHATSAPP_DM_POLICY || 'open').trim().toLowerCase();
 const ALLOWED_USERS = parseAllowedUsers(process.env.WHATSAPP_ALLOWED_USERS || '');
 const DEFAULT_REPLY_PREFIX = '⚕ *Hermes Agent*\n────────────\n';
 const REPLY_PREFIX = process.env.WHATSAPP_REPLY_PREFIX === undefined
@@ -82,21 +123,21 @@ const CHUNK_DELAY_MS = parseInt(process.env.WHATSAPP_CHUNK_DELAY_MS || '300', 10
 // which pins the bridge's HTTP handler until the upstream aiohttp timeout
 // fires. Fail fast instead so the gateway can surface a real error and retry.
 const SEND_TIMEOUT_MS = parseInt(process.env.WHATSAPP_SEND_TIMEOUT_MS || '60000', 10);
-// Media-group sends must not be reported as posted merely because Baileys
-// accepted relayMessage() locally. Wait for WhatsApp/Baileys ACK evidence for
-// the child image messages before returning success to callers.
-const MEDIA_GROUP_CONFIRM_TIMEOUT_MS = parseInt(process.env.WHATSAPP_MEDIA_GROUP_CONFIRM_TIMEOUT_MS || '20000', 10);
-const MEDIA_GROUP_ITEM_DELAY_MS = parseInt(process.env.WHATSAPP_MEDIA_GROUP_ITEM_DELAY_MS || '250', 10);
-const FORWARD_RULES_FILE = process.env.WHATSAPP_FORWARD_RULES_FILE
-  || path.join(path.dirname(SESSION_DIR), 'forward-rules.json');
-const IGNORE_CHATS_FILE = process.env.WHATSAPP_IGNORE_CHATS_FILE
-  || path.join(path.dirname(SESSION_DIR), 'ignore-chat-ids.json');
-const FORWARD_RULE_DELAY_MS = parseInt(process.env.WHATSAPP_FORWARD_RULE_DELAY_MS || '250', 10);
-const RETRY_STORE_RETENTION_MS = parseInt(process.env.WHATSAPP_RETRY_STORE_RETENTION_MS || String(14 * 24 * 60 * 60 * 1000), 10);
-const RETRY_STORE_MAX_ENTRIES = parseInt(process.env.WHATSAPP_RETRY_STORE_MAX_ENTRIES || '5000', 10);
-const RETRY_STORE_FILE = process.env.WHATSAPP_RETRY_STORE_FILE
+
+const RETRY_STORE_PATH = process.env.HERMES_WHATSAPP_RETRY_STORE_PATH
   || path.join(path.dirname(SESSION_DIR), 'retry-message-store.json');
-const BRIDGE_TEST_MODE = process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1';
+const retryMessageStore = createRetryMessageStore(RETRY_STORE_PATH, {
+  retentionMs: parseInt(process.env.HERMES_WHATSAPP_RETRY_STORE_RETENTION_MS || String(14 * 24 * 60 * 60 * 1000), 10),
+  maxEntries: parseInt(process.env.HERMES_WHATSAPP_RETRY_STORE_MAX_ENTRIES || '5000', 10),
+  logger: (event, fields = {}) => emitBridgeEvent({ event, ...fields }),
+});
+
+const CALLBACK_URL = String(process.env.HERMES_WHATSAPP_CALLBACK_URL || '').trim();
+const CALLBACK_SECRET = String(process.env.HERMES_WHATSAPP_CALLBACK_SECRET || '').trim();
+const CALLBACK_SPOOL_DIR = process.env.HERMES_WHATSAPP_CALLBACK_SPOOL_DIR
+  || path.join(path.dirname(SESSION_DIR), 'callback-spool');
+const CALLBACK_TIMEOUT_MS = parseInt(process.env.HERMES_WHATSAPP_CALLBACK_TIMEOUT_MS || '8000', 10);
+
 
 // --- Send queue: serialise all sock.sendMessage() calls across concurrent
 //     HTTP handlers so a single Baileys socket never has overlapping sends.
@@ -115,14 +156,7 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function sendMessageRawWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
-  validateOutboundPayload(chatId, payload);
-  logBridgeEvent('outbound_send', {
-    messageId: null,
-    target: chatId,
-    messageType: messageTypeFromPayload(payload),
-    timestamp: Date.now(),
-  });
+function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(
@@ -130,244 +164,10 @@ function sendMessageRawWithTimeout(chatId, payload, options = {}, timeoutMs = SE
       timeoutMs,
     );
   });
-  return Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
-    .then((sent) => {
-      trackSentMessageId(sent);
-      if (sent?.key?.id && sent?.message) {
-        storeOutboundMessageForRetry(sent.key.remoteJid || chatId, sent.key.id, sent.message, {
-          messageType: messageTypeFromProto(sent.message),
-        });
-      }
-      logBridgeEvent('server_ack', {
-        messageId: sent?.key?.id || null,
-        target: sent?.key?.remoteJid || chatId,
-        messageType: messageTypeFromProto(sent?.message) || messageTypeFromPayload(payload),
-        timestamp: Date.now(),
-      });
-      return sent;
-    })
-    .finally(() => clearTimeout(timer));
-}
-
-function relayMessageRawWithTimeout(chatId, message, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
-  validateRelayMessage(chatId, message);
-  const messageId = options?.messageId || null;
-  if (messageId) {
-    storeOutboundMessageForRetry(chatId, messageId, message, { messageType: messageTypeFromProto(message) });
-  }
-  logBridgeEvent('retry_relay', {
-    messageId,
-    target: chatId,
-    messageType: messageTypeFromProto(message),
-    timestamp: Date.now(),
-  });
-  let timer;
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`relayMessage timed out after ${timeoutMs / 1000}s`)),
-      timeoutMs,
-    );
-  });
-  return Promise.race([sock.relayMessage(chatId, message, options), timeoutPromise])
-    .finally(() => clearTimeout(timer));
-}
-
-function sendWithTimeout(chatId, payload, timeoutMs = SEND_TIMEOUT_MS) {
-  return enqueueSend(() => sendMessageRawWithTimeout(chatId, payload, {}, timeoutMs));
-}
-
-function loadForwardRules() {
-  if (!existsSync(FORWARD_RULES_FILE)) return [];
-  try {
-    const raw = readFileSync(FORWARD_RULES_FILE, 'utf8').trim();
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    const rules = Array.isArray(parsed)
-      ? parsed
-      : Object.entries(parsed).map(([sourceChatId, target]) => (
-          typeof target === 'string'
-            ? { sourceChatId, targetChatId: target }
-            : { sourceChatId, ...target }
-        ));
-    return rules
-      .filter(rule => rule && rule.enabled !== false && rule.sourceChatId && rule.targetChatId)
-      .map(rule => ({
-        ...rule,
-        sourceChatId: normalizeWhatsAppId(String(rule.sourceChatId)),
-        targetChatId: normalizeWhatsAppId(String(rule.targetChatId)),
-        forwardFromMe: rule.forwardFromMe === true,
-      }));
-  } catch (err) {
-    console.error('[bridge] Failed to load forward rules:', err.message);
-    return [];
-  }
-}
-
-function loadIgnoredChatIds() {
-  if (!existsSync(IGNORE_CHATS_FILE)) return new Set();
-  try {
-    const raw = readFileSync(IGNORE_CHATS_FILE, 'utf8').trim();
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    const values = Array.isArray(parsed)
-      ? parsed
-      : Object.entries(parsed)
-          .filter(([, config]) => config === true || (config && config.enabled !== false))
-          .map(([chatId]) => chatId);
-    return new Set(values.filter(Boolean).map(chatId => normalizeWhatsAppId(String(chatId))));
-  } catch (err) {
-    console.error('[bridge] Failed to load ignored chat ids:', err.message);
-    return new Set();
-  }
-}
-
-function isIgnoredChat(chatId) {
-  return loadIgnoredChatIds().has(chatId);
-}
-
-async function copyMessageWithPrefix(rule, msg) {
-  const prefix = String(rule.prefix || '').trim();
-  const source = getMessageContent(msg);
-  const textWithPrefix = (text = '') => {
-    const body = String(text || '').trim();
-    return body ? `${prefix}\n\n${body}` : prefix;
-  };
-
-  const sendTextThenForward = async (reason) => {
-    if (prefix) {
-      const note = await sendWithTimeout(rule.targetChatId, { text: prefix });
-      trackSentMessageId(note);
-    }
-    const sent = await sendWithTimeout(rule.targetChatId, { forward: msg, force: true });
-    trackSentMessageId(sent);
-    logBridgeEvent('forward-rule-copy-fallback-forwarded', {
-      reason,
-      sourceChatId: msg.key.remoteJid,
-      targetChatId: rule.targetChatId,
-      sourceMessageId: msg.key.id,
-      forwardedMessageId: sent?.key?.id || null,
-    });
-    return sent;
-  };
-
-  const skipUnsupported = (reason) => {
-    logBridgeEvent('forward-rule-copy-skipped', {
-      reason,
-      sourceChatId: msg.key.remoteJid,
-      targetChatId: rule.targetChatId,
-      sourceMessageId: msg.key.id,
-      messageTypes: Object.keys(source || {}),
-    });
-    return null;
-  };
-
-  if (source.conversation) {
-    return sendWithTimeout(rule.targetChatId, { text: textWithPrefix(source.conversation) });
-  }
-
-  if (source.extendedTextMessage?.text) {
-    return sendWithTimeout(rule.targetChatId, { text: textWithPrefix(source.extendedTextMessage.text) });
-  }
-
-  if (source.imageMessage) {
-    try {
-      const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-      return sendWithTimeout(rule.targetChatId, {
-        image: buf,
-        caption: textWithPrefix(source.imageMessage.caption || ''),
-        mimetype: source.imageMessage.mimetype || 'image/jpeg',
-      });
-    } catch (err) {
-      logBridgeEvent('forward-rule-copy-media-failed', {
-        mediaType: 'image',
-        sourceChatId: msg.key.remoteJid,
-        targetChatId: rule.targetChatId,
-        sourceMessageId: msg.key.id,
-        error: err.message,
-      });
-      return null;
-    }
-  }
-
-  if (source.videoMessage) {
-    try {
-      const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-      return sendWithTimeout(rule.targetChatId, {
-        video: buf,
-        caption: textWithPrefix(source.videoMessage.caption || ''),
-        mimetype: source.videoMessage.mimetype || 'video/mp4',
-        gifPlayback: !!source.videoMessage.gifPlayback,
-      });
-    } catch (err) {
-      logBridgeEvent('forward-rule-copy-media-failed', {
-        mediaType: 'video',
-        sourceChatId: msg.key.remoteJid,
-        targetChatId: rule.targetChatId,
-        sourceMessageId: msg.key.id,
-        error: err.message,
-      });
-      return null;
-    }
-  }
-
-  if (source.documentMessage) {
-    try {
-      const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-      return sendWithTimeout(rule.targetChatId, {
-        document: buf,
-        caption: textWithPrefix(source.documentMessage.caption || ''),
-        mimetype: source.documentMessage.mimetype || 'application/octet-stream',
-        fileName: source.documentMessage.fileName || 'document',
-      });
-    } catch (err) {
-      logBridgeEvent('forward-rule-copy-media-failed', {
-        mediaType: 'document',
-        sourceChatId: msg.key.remoteJid,
-        targetChatId: rule.targetChatId,
-        sourceMessageId: msg.key.id,
-        error: err.message,
-      });
-      return null;
-    }
-  }
-
-  // WhatsApp audio/sticker/contact/reaction/protocol messages do not support an
-  // added caption in the same bubble. Native fallback forwarding can render as
-  // an empty/blank message in the destination, so skip these instead.
-  return skipUnsupported('unsupported_same_bubble_message_type');
-}
-
-async function forwardMessageByRules(msg, chatId) {
-  const rules = loadForwardRules().filter(rule => rule.sourceChatId === chatId);
-  if (rules.length === 0) return;
-
-  for (const rule of rules) {
-    if (!rule.forwardFromMe && msg.key.fromMe) continue;
-    if (rule.targetChatId === chatId) continue;
-    try {
-      const sent = (rule.mode === 'copy_with_prefix' || rule.prefix)
-        ? await copyMessageWithPrefix(rule, msg)
-        : await sendWithTimeout(rule.targetChatId, { forward: msg, force: true });
-      if (!sent) continue;
-      trackSentMessageId(sent);
-      logBridgeEvent('forward-rule-forwarded', {
-        sourceChatId: chatId,
-        targetChatId: rule.targetChatId,
-        sourceMessageId: msg.key.id,
-        forwardedMessageId: sent?.key?.id || null,
-        mode: rule.mode || (rule.prefix ? 'copy_with_prefix' : 'native_forward'),
-      });
-      await sleep(FORWARD_RULE_DELAY_MS);
-    } catch (err) {
-      logBridgeEvent('forward-rule-failed', {
-        sourceChatId: chatId,
-        targetChatId: rule.targetChatId,
-        sourceMessageId: msg.key.id,
-        mode: rule.mode || (rule.prefix ? 'copy_with_prefix' : 'native_forward'),
-        error: err.message,
-      });
-    }
-  }
+  return enqueueSend(() =>
+    Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
+      .finally(() => clearTimeout(timer))
+  );
 }
 
 function formatOutgoingMessage(message) {
@@ -401,176 +201,20 @@ function splitLongMessage(message, maxLength = MAX_MESSAGE_LENGTH) {
   return chunks;
 }
 
+function rememberSentMessage(sent, payload) {
+  if (!sent?.key?.id) return;
+  if (sent.message) {
+    messageStore.remember(sent);
+    return;
+  }
+  const syntheticMessage = pollCreationMessageFromPayload(payload);
+  if (syntheticMessage) {
+    messageStore.remember({ ...sent, message: syntheticMessage });
+  }
+}
+
 function trackSentMessageId(sent) {
-  if (sent?.key?.id) {
-    recentlySentIds.add(sent.key.id);
-    if (recentlySentIds.size > MAX_RECENT_IDS) {
-      recentlySentIds.delete(recentlySentIds.values().next().value);
-    }
-  }
-}
-
-
-function retryStorePath() {
-  return RETRY_STORE_FILE;
-}
-
-function retryStoreKey(remoteJid, messageId) {
-  return `${String(remoteJid || '')}|${String(messageId || '')}`;
-}
-
-function messageTypeFromProto(message) {
-  const content = getMessageContent(message) || message;
-  if (!content || typeof content !== 'object') return '';
-  if (content.conversation || content.extendedTextMessage) return 'text';
-  if (content.imageMessage) return 'image';
-  if (content.documentMessage) return 'document';
-  if (content.videoMessage) return 'video';
-  if (content.audioMessage) return 'audio';
-  if (content.stickerMessage) return 'sticker';
-  if (content.albumMessage) return 'album';
-  const keys = Object.keys(content).filter(k => content[k] !== undefined && content[k] !== null);
-  return keys[0] || '';
-}
-
-function messageTypeFromPayload(payload) {
-  if (!payload || typeof payload !== 'object') return '';
-  if (payload.text || payload.conversation) return 'text';
-  if (payload.image) return 'image';
-  if (payload.document) return 'document';
-  if (payload.video) return 'video';
-  if (payload.audio) return 'audio';
-  if (payload.sticker) return 'sticker';
-  if (payload.forward) return 'forward';
-  return Object.keys(payload).find(k => payload[k] !== undefined && payload[k] !== null) || '';
-}
-
-function bufferLikeHasBytes(value) {
-  if (!value) return false;
-  if (Buffer.isBuffer(value)) return value.length > 0;
-  if (value instanceof Uint8Array) return value.byteLength > 0;
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function protoHasUsefulContent(message) {
-  const content = getMessageContent(message) || message;
-  if (!content || typeof content !== 'object') return false;
-  if (typeof content.conversation === 'string') return content.conversation.trim().length > 0;
-  if (content.extendedTextMessage) return String(content.extendedTextMessage.text || '').trim().length > 0;
-  if (content.imageMessage) return true;
-  if (content.videoMessage) return true;
-  if (content.audioMessage) return true;
-  if (content.stickerMessage) return true;
-  if (content.albumMessage) return true;
-  if (content.documentMessage) {
-    const doc = content.documentMessage;
-    return !!(doc.url || doc.directPath || doc.mediaKey || doc.fileSha256 || doc.fileName || doc.title || doc.mimetype);
-  }
-  return Object.keys(content).some(k => content[k] && typeof content[k] === 'object');
-}
-
-function validateOutboundPayload(chatId, payload) {
-  const messageType = messageTypeFromPayload(payload);
-  let ok = false;
-  if (payload && typeof payload === 'object') {
-    if (typeof payload.text === 'string') ok = payload.text.trim().length > 0;
-    else if (typeof payload.conversation === 'string') ok = payload.conversation.trim().length > 0;
-    else if (payload.image) ok = bufferLikeHasBytes(payload.image);
-    else if (payload.video) ok = bufferLikeHasBytes(payload.video);
-    else if (payload.audio) ok = bufferLikeHasBytes(payload.audio);
-    else if (payload.sticker) ok = bufferLikeHasBytes(payload.sticker);
-    else if (payload.document) ok = bufferLikeHasBytes(payload.document) && String(payload.mimetype || '').trim().length > 0;
-    else if (payload.forward) ok = protoHasUsefulContent(payload.forward?.message || payload.forward);
-  }
-  if (!ok) {
-    logBridgeEvent('outbound_rejected_empty', { messageId: null, target: chatId, messageType, timestamp: Date.now() });
-    const err = new Error('empty outbound message rejected');
-    err.statusCode = 422;
-    throw err;
-  }
-  return true;
-}
-
-function validateRelayMessage(chatId, message) {
-  if (!protoHasUsefulContent(message)) {
-    logBridgeEvent('outbound_rejected_empty', { messageId: null, target: chatId, messageType: messageTypeFromProto(message), timestamp: Date.now() });
-    const err = new Error('empty outbound relay message rejected');
-    err.statusCode = 422;
-    throw err;
-  }
-  return true;
-}
-
-function readRetryStore() {
-  try {
-    if (!existsSync(RETRY_STORE_FILE)) return { version: 1, entries: {} };
-    const parsed = JSON.parse(readFileSync(RETRY_STORE_FILE, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
-      return { version: 1, entries: {} };
-    }
-    return parsed;
-  } catch (err) {
-    logBridgeEvent('retry_store_decode_failed', { messageId: null, target: null, messageType: null, timestamp: Date.now(), error: err.message });
-    return { version: 1, entries: {} };
-  }
-}
-
-function pruneRetryStore(store, now = Date.now()) {
-  const entries = Object.entries(store.entries || {})
-    .filter(([, entry]) => entry && Number(entry.createdAt || 0) >= now - RETRY_STORE_RETENTION_MS)
-    .sort((a, b) => Number(b[1].createdAt || 0) - Number(a[1].createdAt || 0))
-    .slice(0, RETRY_STORE_MAX_ENTRIES);
-  store.entries = Object.fromEntries(entries);
-  return store;
-}
-
-function writeRetryStore(store) {
-  mkdirSync(path.dirname(RETRY_STORE_FILE), { recursive: true });
-  const tmp = `${RETRY_STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(pruneRetryStore(store), null, 2), { mode: 0o600 });
-  try { chmodSync(tmp, 0o600); } catch {}
-  renameSync(tmp, RETRY_STORE_FILE);
-  try { chmodSync(RETRY_STORE_FILE, 0o600); } catch {}
-}
-
-function storeOutboundMessageForRetry(remoteJid, messageId, message, extra = {}) {
-  if (!remoteJid || !messageId || !protoHasUsefulContent(message)) return false;
-  try {
-    const encoded = Buffer.from(proto.Message.encode(proto.Message.fromObject(message)).finish()).toString('base64');
-    const store = readRetryStore();
-    store.entries[retryStoreKey(remoteJid, messageId)] = {
-      remoteJid: String(remoteJid),
-      messageId: String(messageId),
-      messageType: extra.messageType || messageTypeFromProto(message),
-      createdAt: Date.now(),
-      protobufBase64: encoded,
-    };
-    writeRetryStore(store);
-    return true;
-  } catch (err) {
-    logBridgeEvent('retry_store_write_failed', { messageId, target: remoteJid, messageType: messageTypeFromProto(message), timestamp: Date.now(), error: err.message });
-    return false;
-  }
-}
-
-function getStoredMessageForRetry(remoteJid, messageId, extra = {}) {
-  const store = readRetryStore();
-  const entry = store.entries?.[retryStoreKey(remoteJid, messageId)];
-  const participant = extra.participant || null;
-  const retryCount = extra.retryCount ?? null;
-  if (!entry) {
-    logBridgeEvent('retry_store_miss', { messageId, target: remoteJid, messageType: null, participant, retryCount, timestamp: Date.now() });
-    return undefined;
-  }
-  try {
-    const decoded = proto.Message.decode(Buffer.from(entry.protobufBase64, 'base64'));
-    if (!protoHasUsefulContent(decoded)) throw new Error('stored retry message has no useful content');
-    logBridgeEvent('retry_store_hit', { messageId, target: remoteJid, messageType: entry.messageType || messageTypeFromProto(decoded), participant, retryCount, timestamp: Date.now() });
-    return decoded;
-  } catch (err) {
-    logBridgeEvent('retry_store_decode_failed', { messageId, target: remoteJid, messageType: entry.messageType || null, participant, retryCount, timestamp: Date.now(), error: err.message });
-    return undefined;
-  }
+  rememberSentId(sent?.key?.id);
 }
 
 function normalizeWhatsAppId(value) {
@@ -578,8 +222,153 @@ function normalizeWhatsAppId(value) {
   return String(value).replace(':', '@');
 }
 
+function redactWhatsAppId(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const [userPart, domainPart = ''] = raw.split('@', 2);
+  const bare = userPart.split(':', 1)[0];
+  const digits = bare.replace(/\D/g, '');
+  const suffix = digits ? digits.slice(-4) : bare.slice(-4);
+  return `${suffix ? `…${suffix}` : '…'}${domainPart ? `@${domainPart}` : ''}`;
+}
+
+function emitDebugEvent(payload) {
+  if (!WHATSAPP_DEBUG) return;
+  try {
+    console.log(JSON.stringify({ event: 'debug', ...payload }));
+  } catch {}
+}
+
+
+function emitBridgeEvent(payload) {
+  try {
+    console.log(JSON.stringify({ ts: Date.now(), ...payload }));
+  } catch {}
+}
+
+function messageTypeOf(message) {
+  if (!message || typeof message !== 'object') return null;
+  return Object.keys(message).find(k => message[k] !== undefined && message[k] !== null) || null;
+}
+
+function validateOutboundPayload(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (typeof payload.text === 'string') return payload.text.trim().length > 0;
+  if (typeof payload.conversation === 'string') return payload.conversation.trim().length > 0;
+  return Object.entries(payload).some(([key, value]) => key !== 'caption' && key !== 'contextInfo' && value !== undefined && value !== null && value !== '');
+}
+
+async function storeOutboundMessageForRetry(sent, fallbackPayload = null, callback = null) {
+  const remoteJid = sent?.key?.remoteJid;
+  const messageId = sent?.key?.id;
+  const message = sent?.message || fallbackPayload;
+  if (!remoteJid || !messageId || !message || !validateOutboundPayload(message)) return false;
+  try {
+    const protobufBase64 = Buffer.from(proto.Message.encode(message).finish()).toString('base64');
+    await retryMessageStore.set(remoteJid, messageId, protobufBase64, { messageType: messageTypeOf(message), callback });
+    emitBridgeEvent({ event: 'retry_store_saved', messageId, chatId: redactWhatsAppId(remoteJid), messageType: messageTypeOf(message) });
+    return true;
+  } catch (err) {
+    emitBridgeEvent({ event: 'retry_store_save_failed', messageId, chatId: redactWhatsAppId(remoteJid), error: err?.message || String(err) });
+    return false;
+  }
+}
+
+async function getStoredMessageForRetry(key) {
+  const remoteJid = key?.remoteJid;
+  const messageId = key?.id;
+  emitBridgeEvent({ event: 'retry_requested', messageId, chatId: redactWhatsAppId(remoteJid) });
+  if (!remoteJid || !messageId) return undefined;
+  const entry = await retryMessageStore.get(remoteJid, messageId);
+  if (!entry?.protobufBase64) {
+    emitBridgeEvent({ event: 'retry_store_miss', messageId, chatId: redactWhatsAppId(remoteJid) });
+    return undefined;
+  }
+  try {
+    const decoded = proto.Message.decode(Buffer.from(entry.protobufBase64, 'base64'));
+    emitBridgeEvent({ event: 'retry_store_hit', messageId, chatId: redactWhatsAppId(remoteJid), messageType: messageTypeOf(decoded) });
+    return decoded;
+  } catch (err) {
+    emitBridgeEvent({ event: 'retry_store_decode_failed', messageId, chatId: redactWhatsAppId(remoteJid), error: err?.message || String(err) });
+    return undefined;
+  }
+}
+
+function signCallbackPayload(rawBody, timestamp, secret = CALLBACK_SECRET) {
+  return 'sha256=' + createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest('hex');
+}
+
+async function postJsonWithTimeout(url, body, headers, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { method: 'POST', headers, body, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function deliverHermesCallback(payload) {
+  if (!CALLBACK_URL || !CALLBACK_SECRET) return false;
+  const rawBody = JSON.stringify(payload);
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = signCallbackPayload(rawBody, timestamp);
+  const spoolName = `${Date.now()}-${randomBytes(6).toString('hex')}.json`;
+  const spoolPath = path.join(CALLBACK_SPOOL_DIR, spoolName);
+  try { mkdirSync(CALLBACK_SPOOL_DIR, { recursive: true, mode: 0o700 }); } catch {}
+  try { await import('fs/promises').then(fs => fs.writeFile(spoolPath, rawBody, { mode: 0o600 })); } catch {}
+  try {
+    const response = await postJsonWithTimeout(CALLBACK_URL, rawBody, {
+      'Content-Type': 'application/json',
+      'X-Hermes-Timestamp': timestamp,
+      'X-Hermes-Signature': signature,
+    }, CALLBACK_TIMEOUT_MS);
+    if (!response.ok) throw new Error(`callback HTTP ${response.status}`);
+    try { unlinkSync(spoolPath); } catch {}
+    emitBridgeEvent({ event: 'callback_delivered', status: payload.status, messageId: payload.external_message_id });
+    return true;
+  } catch (err) {
+    emitBridgeEvent({ event: 'callback_spooled', status: payload.status, messageId: payload.external_message_id, error: err?.message || String(err), spoolPath });
+    return false;
+  }
+}
+
+async function callbackPayloadFromAsyncError(updateLike) {
+  const key = updateLike?.key || updateLike?.message?.key || {};
+  const messageId = key?.id || updateLike?.id || updateLike?.messageId;
+  const remoteJid = key?.remoteJid || updateLike?.remoteJid || updateLike?.chatId;
+  const error = updateLike?.error || updateLike?.update?.error || updateLike?.receipt?.error || updateLike?.status;
+  const text = JSON.stringify(error || updateLike || {});
+  const code = error?.output?.statusCode || error?.statusCode || error?.code || updateLike?.statusCode;
+  const isSmax479 = Number(code) === 479 || /smax-invalid|\b479\b/i.test(text);
+  if (!messageId || !isSmax479) return null;
+  const entry = remoteJid ? await retryMessageStore.get(remoteJid, messageId) : null;
+  const callback = entry?.callback && typeof entry.callback === 'object' ? entry.callback : {};
+  const correlation = String(callback.correlation_id || callback.delivery_id || callback.artifact_id || updateLike?.delivery_id || updateLike?.deliveryId || '').trim();
+  return {
+    delivery_id: correlation || messageId,
+    artifact_id: callback.artifact_id || undefined,
+    external_message_id: messageId,
+    provider_message_id: messageId,
+    status: 'failed',
+    retryable: false,
+    error_type: 'smax_invalid_479',
+    error_message: 'WhatsApp reported asynchronous smax-invalid 479 for a message already accepted by the bridge.',
+    occurred_at: new Date().toISOString(),
+    remote_jid: remoteJid,
+  };
+}
+
+async function handleAsyncProviderUpdate(updateLike) {
+  const payload = await callbackPayloadFromAsyncError(updateLike);
+  if (!payload) return false;
+  emitBridgeEvent({ event: 'smax_invalid', messageId: payload.external_message_id, chatId: redactWhatsAppId(updateLike?.key?.remoteJid || updateLike?.remoteJid || '') });
+  await deliverHermesCallback(payload);
+  return true;
+}
+
 function getMessageContent(msg) {
-  const content = msg?.message || msg || {};
+  const content = msg?.message || {};
   if (content.ephemeralMessage?.message) return content.ephemeralMessage.message;
   if (content.viewOnceMessage?.message) return content.viewOnceMessage.message;
   if (content.viewOnceMessageV2?.message) return content.viewOnceMessageV2.message;
@@ -624,184 +413,135 @@ const logger = pino({ level: 'warn' });
 const messageQueue = [];
 const MAX_QUEUE_SIZE = 100;
 
-// Track recently sent message IDs to prevent echo-back loops with media
-const recentlySentIds = new Set();
-const MAX_RECENT_IDS = 50;
+// Track recently sent message IDs.  Two purposes:
+//   1. Prevent echo-back loops with media in self-chat mode.
+//   2. (When WHATSAPP_FORWARD_OWNER_MESSAGES=true) distinguish our own
+//      bot-API outbound messages from owner-typed messages on the linked
+//      device so we can forward only the latter.
+// Capacity bounded (see outbound_ids.js) to keep memory flat under
+// sustained sending.
+const recentlySentIds = createOutboundIdTracker(512);
+const recentlyProcessedPollUpdates = createOutboundIdTracker(512);
+const messageStore = createBoundedMessageStore(512);
 
-// ACK/receipt observability for outgoing sends. For group chats Baileys usually
-// emits message-receipt.update (participant receipt) instead of messages.update
-// status, so media-group confirmation must listen to both.
-const latestMessageConfirmations = new Map();
-const pendingMessageConfirmations = new Map();
-
-const bridgeEventsForTest = [];
-
-function logBridgeEvent(event, fields = {}) {
-  const normalized = { event, messageId: fields.messageId ?? fields.id ?? null, target: fields.target ?? fields.chatId ?? null, messageType: fields.messageType ?? null, timestamp: fields.timestamp ?? fields.at ?? Date.now(), participant: fields.participant ?? fields.userJid ?? null, ...fields };
-  if (BRIDGE_TEST_MODE) bridgeEventsForTest.push(normalized);
-  try {
-    console.log(`[bridge] ${event}`, JSON.stringify(fields));
-  } catch {
-    console.log(`[bridge] ${event}`);
-  }
-}
-
-function getBridgeEventsForTest() { return bridgeEventsForTest.slice(); }
-function resetBridgeEventsForTest() { bridgeEventsForTest.splice(0, bridgeEventsForTest.length); }
-
-function confirmationIsPositive(evidence) {
-  if (!evidence) return false;
-  if (evidence.status >= proto.WebMessageInfo.Status.SERVER_ACK) return true;
-  if (evidence.receiptTimestamp || evidence.readTimestamp || evidence.playedTimestamp) return true;
-  return false;
-}
-
-function noteMessageConfirmation(messageId, evidence = {}) {
-  if (!messageId) return;
-  const normalized = String(messageId);
-  const event = { id: normalized, at: Date.now(), ...evidence };
-  latestMessageConfirmations.set(normalized, event);
-  if (latestMessageConfirmations.size > 500) {
-    const first = latestMessageConfirmations.keys().next().value;
-    latestMessageConfirmations.delete(first);
-  }
-
-  if (event.source === 'message-receipt.update') {
-    logBridgeEvent('message_receipt', {
-      messageId: normalized,
-      target: event.chatId,
-      messageType: null,
-      participant: event.userJid,
-      timestamp: event.at,
-      receiptTimestamp: event.receiptTimestamp,
-      readTimestamp: event.readTimestamp,
-    });
-  } else if (String(event.error || '') === '479') {
-    logBridgeEvent('smax_invalid', {
-      messageId: normalized,
-      target: event.chatId,
-      messageType: null,
-      participant: event.participant || event.userJid || null,
-      timestamp: event.at,
-      status: event.status,
-      error: event.error,
-    });
-  } else if (confirmationIsPositive(event)) {
-    logBridgeEvent('server_ack', {
-      messageId: normalized,
-      target: event.chatId,
-      messageType: null,
-      participant: event.participant || event.userJid || null,
-      timestamp: event.at,
-      status: event.status,
-    });
-  }
-  logBridgeEvent('message-confirmation', event);
-
-  const waiters = pendingMessageConfirmations.get(normalized);
-  if (!waiters) return;
-  for (const waiter of Array.from(waiters)) {
-    waiter.events.push(event);
-    if (event.status === proto.WebMessageInfo.Status.ERROR || event.error) {
-      waiter.errors.push(event);
-    } else if (confirmationIsPositive(event)) {
-      waiter.pending.delete(normalized);
-      waiter.confirmed[normalized] = event;
+function normalizePollUpdateOptions(aggregation, pollUpdateMessage, meId) {
+  const selected = [];
+  for (const option of aggregation || []) {
+    if ((option.voters || []).length > 0 && option.name && option.name !== 'Unknown') {
+      selected.push(option.name);
     }
-    maybeFinishConfirmationWaiter(waiter);
   }
+  if (selected.length > 0) return selected;
+
+  // Fallback for already-decrypted pollUpdateMessage payloads where Baileys did
+  // not have the creation message available. This may only yield hashes, but
+  // keeping them in metadata is still better than dropping the vote entirely.
+  const raw = pollUpdateMessage?.vote?.selectedOptions || [];
+  return raw.map(option => String(option)).filter(Boolean);
 }
 
-function maybeFinishConfirmationWaiter(waiter) {
-  if (waiter.done) return;
-  if (waiter.errors.length) {
-    waiter.done = true;
-    clearTimeout(waiter.timer);
-    unregisterConfirmationWaiter(waiter);
-    const err = new Error(`message confirmation failed for ${waiter.errors[0].id}: ${waiter.errors[0].error || waiter.errors[0].status}`);
-    err.confirmation = confirmationSnapshot(waiter);
-    waiter.reject(err);
+function pollAggregationSummary(aggregation) {
+  return (aggregation || []).map(option => ({
+    name: option?.name || '',
+    voterCount: (option?.voters || []).length,
+  }));
+}
+
+function logPollUpdateDiagnostic({ sourcePath, pollId, pollCreation, pollUpdates, selectedOptions, aggregation }) {
+  const firstUpdate = pollUpdates?.[0] || {};
+  try {
+    console.log(JSON.stringify({
+      event: 'poll_update_decode',
+      sourcePath,
+      pollId: pollId || '',
+      pollCreationFound: !!pollCreation,
+      updateKeys: Object.keys(firstUpdate),
+      hasVote: !!firstUpdate.vote,
+      selectedOptionsLength: selectedOptions?.length || 0,
+      aggregation: pollAggregationSummary(aggregation),
+    }));
+  } catch {}
+}
+
+function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
+  const chatId = normalizeWhatsAppId(key?.remoteJid || update?.pollUpdates?.[0]?.pollUpdateMessageKey?.remoteJid || '');
+  const senderId = normalizeWhatsAppId(
+    key?.participant
+    || update?.pollUpdates?.[0]?.pollUpdateMessageKey?.participant
+    || chatId
+  );
+  const pollId = key?.id
+    || update?.pollUpdates?.[0]?.pollCreationMessageKey?.id
+    || update?.pollUpdates?.[0]?.pollUpdateMessageKey?.id
+    || '';
+  // Only surface votes on polls Hermes itself created (tracked when
+  // /send-poll returns). Arbitrary human polls in a group chat must not
+  // inject agent-visible messages on every vote.
+  if (!pollId || !recentlySentIds.has(pollId)) {
+    if (WHATSAPP_DEBUG) {
+      try { console.log(JSON.stringify({ event: 'ignored', reason: 'foreign_poll_update', pollId })); } catch {}
+    }
     return;
   }
-  if (waiter.pending.size === 0) {
-    waiter.done = true;
-    clearTimeout(waiter.timer);
-    unregisterConfirmationWaiter(waiter);
-    waiter.resolve(confirmationSnapshot(waiter));
-  }
-}
-
-function confirmationSnapshot(waiter) {
-  return {
-    confirmed: Object.keys(waiter.confirmed),
-    pending: Array.from(waiter.pending),
-    events: waiter.events,
+  const chosenText = selectedOptions.length ? selectedOptions.join(', ') : `[Poll update${pollId ? `: ${pollId}` : ''}]`;
+  const dedupeId = `poll:${pollId}:${senderId}:${selectedOptions.join('|')}`;
+  if (recentlyProcessedPollUpdates.has(dedupeId)) return;
+  recentlyProcessedPollUpdates.remember(dedupeId);
+  const event = {
+    messageId: `${pollId || 'poll'}:update:${Date.now()}`,
+    chatId,
+    senderId,
+    senderName: senderId.replace(/@.*/, ''),
+    chatName: chatId.replace(/@.*/, ''),
+    isGroup: chatId.endsWith('@g.us'),
+    body: chosenText,
+    hasMedia: false,
+    mediaType: 'poll_update',
+    mime: '',
+    fileName: '',
+    nativeType: 'pollUpdateMessage',
+    nativeMetadata: {
+      pollUpdate: {
+        pollId,
+        selectedOptions,
+        aggregation,
+      },
+    },
+    mediaUrls: [],
+    mentionedIds: [],
+    quotedMessageId: pollId,
+    quotedParticipant: '',
+    quotedRemoteJid: chatId,
+    quotedText: '',
+    hasQuotedMessage: !!pollId,
+    botIds: [],
+    timestamp: Math.floor(Date.now() / 1000),
   };
-}
-
-function unregisterConfirmationWaiter(waiter) {
-  for (const id of waiter.ids) {
-    const set = pendingMessageConfirmations.get(id);
-    if (!set) continue;
-    set.delete(waiter);
-    if (set.size === 0) pendingMessageConfirmations.delete(id);
+  messageQueue.push(event);
+  if (messageQueue.length > MAX_QUEUE_SIZE) {
+    messageQueue.shift();
   }
 }
 
-function waitForMessageConfirmations(ids, timeoutMs = MEDIA_GROUP_CONFIRM_TIMEOUT_MS) {
-  const wanted = Array.from(new Set((ids || []).filter(Boolean).map(String)));
-  if (!wanted.length) return Promise.resolve({ confirmed: [], pending: [], events: [] });
-
-  return new Promise((resolve, reject) => {
-    const waiter = {
-      ids: wanted,
-      pending: new Set(wanted),
-      confirmed: {},
-      events: [],
-      errors: [],
-      done: false,
-      resolve,
-      reject,
-      timer: null,
-    };
-
-    for (const id of wanted) {
-      if (!pendingMessageConfirmations.has(id)) pendingMessageConfirmations.set(id, new Set());
-      pendingMessageConfirmations.get(id).add(waiter);
-      const existing = latestMessageConfirmations.get(id);
-      if (confirmationIsPositive(existing)) {
-        waiter.pending.delete(id);
-        waiter.confirmed[id] = existing;
-        waiter.events.push(existing);
-      }
-    }
-
-    waiter.timer = setTimeout(() => {
-      if (waiter.done) return;
-      waiter.done = true;
-      unregisterConfirmationWaiter(waiter);
-      const err = new Error(`message confirmation timed out after ${timeoutMs}ms`);
-      err.confirmation = confirmationSnapshot(waiter);
-      reject(err);
-    }, timeoutMs);
-
-    maybeFinishConfirmationWaiter(waiter);
-  });
+function rememberSentId(id) {
+  recentlySentIds.remember(id);
 }
 
 let sock = null;
 let connectionState = 'disconnected';
 
-function setBridgeTestSocket(mockSock, state = 'connected') {
-  if (!BRIDGE_TEST_MODE) {
-    throw new Error('setBridgeTestSocket is only available when HERMES_WHATSAPP_BRIDGE_TEST=1');
-  }
-  sock = mockSock;
-  connectionState = state;
+function emitPairEvent(event) {
+  if (!PAIR_JSON) return;
+  try {
+    console.log(JSON.stringify({ ts: Date.now(), ...event }));
+  } catch {}
 }
 
-function buildSocketConfig({ state, version }) {
-  return {
+async function startSocket() {
+  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  sock = makeWASocket({
     version,
     auth: state,
     logger,
@@ -809,85 +549,26 @@ function buildSocketConfig({ state, version }) {
     browser: ['Hermes Agent', 'Chrome', '120.0'],
     syncFullHistory: false,
     markOnlineOnConnect: false,
-    // Let Baileys request the official high-quality URL preview from the
-    // paired phone. Do not construct manual linkPreview payloads in /send.
-    generateHighQualityLinkPreview: true,
-    // Required for Baileys 7.x retry handshakes. Return only the original
-    // proto.IMessage from the persistent retry store. On miss, fail closed with
-    // undefined; never synthesize a blank `{ conversation: '' }` placeholder.
-    getMessage: async (key = {}) => {
-      const remoteJid = key.remoteJid || key.chatId || '';
-      const messageId = key.id || key.messageId || '';
-      const participant = key.participant || key.userJid || null;
-      const retryCount = key.retryCount ?? key.retry_count ?? null;
-      logBridgeEvent('retry_requested', { messageId, target: remoteJid, messageType: null, participant, retryCount, timestamp: Date.now() });
-      const stored = getStoredMessageForRetry(remoteJid, messageId, { participant, retryCount });
-      if (!stored) {
-        logBridgeEvent('retry_message_missing', { messageId, target: remoteJid, messageType: null, participant, retryCount, timestamp: Date.now() });
-        return undefined;
-      }
-      return stored;
+    // Required for Baileys 7.x: without this, incoming messages that need
+    // E2EE session re-establishment are silently dropped (msg.message === null)
+    getMessage: async (key) => {
+      return getStoredMessageForRetry(key);
     },
-  };
-}
-
-async function startSocket() {
-  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  let version;
-  try {
-    const waWeb = await fetchLatestWaWebVersion();
-    version = waWeb.version;
-    console.log(`🌐 Using WhatsApp Web version ${version.join('.')} from fetchLatestWaWebVersion()`);
-  } catch (error) {
-    const baileys = await fetchLatestBaileysVersion();
-    version = baileys.version;
-    console.log(`🌐 Using WhatsApp Web version ${version.join('.')} from fetchLatestBaileysVersion fallback`);
-  }
-
-  sock = makeWASocket(buildSocketConfig({ state, version }));
+  });
 
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
-
-  sock.ev.on('messages.update', (updates) => {
-    for (const update of updates || []) {
-      const id = update?.key?.id;
-      if (!id) continue;
-      const status = update?.update?.status;
-      const error = update?.update?.messageStubParameters?.[0];
-      if (typeof status !== 'undefined' || error) {
-        noteMessageConfirmation(id, {
-          source: 'messages.update',
-          chatId: update?.key?.remoteJid,
-          status,
-          error,
-          messageTimestamp: update?.update?.messageTimestamp,
-        });
-      }
-    }
-  });
-
-  sock.ev.on('message-receipt.update', (updates) => {
-    for (const update of updates || []) {
-      const id = update?.key?.id;
-      if (!id) continue;
-      noteMessageConfirmation(id, {
-        source: 'message-receipt.update',
-        chatId: update?.key?.remoteJid,
-        userJid: update?.receipt?.userJid,
-        receiptTimestamp: update?.receipt?.receiptTimestamp,
-        readTimestamp: update?.receipt?.readTimestamp,
-        playedTimestamp: update?.receipt?.playedTimestamp,
-      });
-    }
-  });
 
   sock.ev.on('connection.update', (update) => {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      console.log('\n📱 Scan this QR code with WhatsApp on your phone:\n');
-      qrcode.generate(qr, { small: true });
-      console.log('\nWaiting for scan...\n');
+      if (PAIR_JSON) {
+        emitPairEvent({ event: 'qr', qr });
+      } else {
+        console.log('\n📱 Scan this QR code with WhatsApp on your phone:\n');
+        qrcode.generate(qr, { small: true });
+        console.log('\nWaiting for scan...\n');
+      }
     }
 
     if (connection === 'close') {
@@ -895,25 +576,101 @@ async function startSocket() {
       connectionState = 'disconnected';
 
       if (reason === DisconnectReason.loggedOut) {
-        console.log('❌ Logged out. Delete session and restart to re-authenticate.');
+        emitPairEvent({ event: 'error', error: 'logged_out', reason });
+        if (!PAIR_JSON) {
+          console.log('❌ Logged out. Delete session and restart to re-authenticate.');
+        }
         process.exit(1);
       } else {
         // 515 = restart requested (common after pairing). Always reconnect.
-        if (reason === 515) {
-          console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
-        } else {
-          console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in 3s...`);
+        emitPairEvent({ event: 'disconnected', reason });
+        if (!PAIR_JSON) {
+          if (reason === 515) {
+            console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
+          } else {
+            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in 3s...`);
+          }
         }
         setTimeout(startSocket, reason === 515 ? 1000 : 3000);
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
-      console.log('✅ WhatsApp connected!');
+      const connectedUser = sock?.user
+        ? {
+            id: sock.user.id || null,
+            name: sock.user.name || sock.user.verifiedName || null,
+          }
+        : null;
+      emitPairEvent({ event: 'connected', user: connectedUser });
+      if (!PAIR_JSON) {
+        console.log('✅ WhatsApp connected!');
+      }
       if (PAIR_ONLY) {
-        console.log('✅ Pairing complete. Credentials saved.');
+        if (!PAIR_JSON) {
+          console.log('✅ Pairing complete. Credentials saved.');
+        }
         // Give Baileys a moment to flush creds, then exit cleanly
         setTimeout(() => process.exit(0), 2000);
       }
+    }
+  });
+
+  sock.ev.on('messages.update', async (updates) => {
+    for (const { key, update } of updates || []) {
+      await handleAsyncProviderUpdate({ key, update });
+      if (!update?.pollUpdates) continue;
+      const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
+      const pollCreation = messageStore.get(pollCreationId);
+      let aggregation = [];
+      let pollUpdates = update.pollUpdates;
+      try {
+        if (pollCreation) {
+          const meId = jidNormalizedUser(sock.user?.id || 'me');
+          pollUpdates = update.pollUpdates.map(pollUpdate => (
+            pollUpdateForAggregation({
+              pollUpdateMessage: pollUpdate,
+              pollUpdateMessageKey: pollUpdate.pollUpdateMessageKey,
+              pollCreation,
+              decryptPollVote,
+              getKeyAuthor,
+              meId,
+              pollCreatorJids: [
+                jidNormalizedUser(sock.user?.lid || ''),
+                jidNormalizedUser(sock.user?.id || ''),
+                getKeyAuthor(pollUpdate.pollCreationMessageKey || key, jidNormalizedUser(sock.user?.lid || '')),
+                getKeyAuthor(pollUpdate.pollCreationMessageKey || key, jidNormalizedUser(sock.user?.id || '')),
+              ],
+              voterJids: [
+                normalizeWhatsAppId(pollUpdate.pollUpdateMessageKey?.participant || ''),
+                normalizeWhatsAppId(pollUpdate.pollUpdateMessageKey?.remoteJid || key?.remoteJid || ''),
+              ],
+            }) || pollUpdate
+          ));
+          aggregation = getAggregateVotesInPollMessage({
+            message: pollCreation.message,
+            pollUpdates,
+          });
+        }
+      } catch (err) {
+        console.warn('[bridge] failed to aggregate poll update:', err.message);
+      }
+      const selectedOptions = normalizePollUpdateOptions(aggregation, pollUpdates?.[0]);
+      logPollUpdateDiagnostic({
+        sourcePath: 'messages.update',
+        pollId: pollCreationId,
+        pollCreation,
+        pollUpdates,
+        selectedOptions,
+        aggregation,
+      });
+      enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation });
+    }
+  });
+
+
+  sock.ev.on('message-receipt.update', async (updates) => {
+    for (const update of updates || []) {
+      await handleAsyncProviderUpdate(update);
     }
   });
 
@@ -931,55 +688,90 @@ async function startSocket() {
       if (!msg.message) continue;
 
       const chatId = msg.key.remoteJid;
-      if (WHATSAPP_DEBUG) {
-        try {
-          console.log(JSON.stringify({
-            event: 'upsert', type,
-            fromMe: !!msg.key.fromMe, chatId,
-            senderId: msg.key.participant || chatId,
-            messageKeys: Object.keys(msg.message || {}),
-          }));
-        } catch {}
-      }
       const senderId = msg.key.participant || chatId;
       const isGroup = chatId.endsWith('@g.us');
       const senderNumber = senderId.replace(/@.*/, '');
-
-      // Source-to-target forwarding rules are operational automation, not agent
-      // intake. Run them before allowlist rejection so a configured source group
-      // can be mirrored without exposing its messages to the Python agent queue.
-      if (isGroup) {
-        await forwardMessageByRules(msg, chatId);
-      }
-
-      if (isIgnoredChat(chatId)) {
-        logBridgeEvent('ignored', {
-          reason: 'ignored_chat',
-          chatId,
-          senderId,
-          messageId: msg.key.id,
-        });
-        continue;
-      }
+      emitDebugEvent({
+        stage: 'upsert',
+        type,
+        fromMe: !!msg.key.fromMe,
+        chatId: redactWhatsAppId(chatId),
+        senderId: redactWhatsAppId(senderId),
+        messageKeys: Object.keys(msg.message || {}),
+      });
 
       // Handle fromMe messages based on mode
+      let fromOwner = false;
       if (msg.key.fromMe) {
-        if (isGroup || chatId.includes('status')) continue;
-
-        if (WHATSAPP_MODE === 'bot') {
-          // Bot mode: separate number. ALL fromMe are echo-backs of our own replies — skip.
+        if (isGroup || chatId.includes('status')) {
+          emitDebugEvent({
+            stage: 'ignored',
+            reason: isGroup ? 'from_me_group' : 'from_me_status',
+            chatId: redactWhatsAppId(chatId),
+          });
           continue;
         }
 
-        // Self-chat mode: only allow messages in the user's own self-chat
-        // WhatsApp now uses LID (Linked Identity Device) format: 67427329167522@lid
-        // AND classic format: 34652029134@s.whatsapp.net
-        // sock.user has both: { id: "number:10@s.whatsapp.net", lid: "lid_number:10@lid" }
-        const myNumber = (sock.user?.id || '').replace(/:.*@/, '@').replace(/@.*/, '');
-        const myLid = (sock.user?.lid || '').replace(/:.*@/, '@').replace(/@.*/, '');
-        const chatNumber = chatId.replace(/@.*/, '');
-        const isSelfChat = (myNumber && chatNumber === myNumber) || (myLid && chatNumber === myLid);
-        if (!isSelfChat) continue;
+        if (WHATSAPP_MODE === 'bot') {
+          // Bot mode: separate bot number. fromMe inbound is either
+          //   (a) an echo of our own /send (recentlySentIds will catch it), or
+          //   (b) a message the owner typed from their own phone using the
+          //       linked-device session.
+          //
+          // We always drop (a). We drop (b) too unless the operator opts in
+          // via WHATSAPP_FORWARD_OWNER_MESSAGES so existing deployments see
+          // no behavior change. When opted in, we still gate on the
+          // customer chatId allowlist — without that gate, any contact
+          // the owner replied to would leak into Hermes and trigger
+          // implicit handover. See `owner_message_gate.js`.
+          const decision = classifyOwnerMessageGate({
+            fromMe: true,
+            fromOwnerEnabled: FORWARD_OWNER_MESSAGES,
+            recentlySent: recentlySentIds,
+            allowlistMatches: (id) => matchesAllowedUser(id, ALLOWED_USERS, SESSION_DIR),
+            messageId: msg.key.id,
+            chatId,
+          });
+          if (decision.action === 'drop_echo') continue;
+          if (decision.action === 'drop_disabled') continue;
+          if (decision.action === 'drop_allowlist') {
+            try {
+              console.log(JSON.stringify({
+                event: 'ignored',
+                reason: 'allowlist_mismatch_owner_chat',
+                chatId,
+                senderId,
+              }));
+            } catch {}
+            continue;
+          }
+          fromOwner = true;
+        } else {
+          // Self-chat mode: only allow messages in the user's own self-chat.
+          // WhatsApp now uses LID (Linked Identity Device) format: 67427329167522@lid
+          // AND classic format: 34652029134@s.whatsapp.net
+          // sock.user has both: { id: "number:10@s.whatsapp.net", lid: "lid_number:10@lid" }
+          const myNumber = (sock.user?.id || '').replace(/:.*@/, '@').replace(/@.*/, '');
+          const myLid = (sock.user?.lid || '').replace(/:.*@/, '@').replace(/@.*/, '');
+          const chatNumber = chatId.replace(/@.*/, '');
+          const isSelfChat = (myNumber && chatNumber === myNumber) || (myLid && chatNumber === myLid);
+          emitDebugEvent({
+            stage: 'self_chat_check',
+            matched: !!isSelfChat,
+            chatId: redactWhatsAppId(chatId),
+            accountId: redactWhatsAppId(sock.user?.id),
+            accountLid: redactWhatsAppId(sock.user?.lid),
+          });
+          if (!isSelfChat) {
+            emitDebugEvent({
+              stage: 'ignored',
+              reason: 'self_chat_mismatch',
+              chatId: redactWhatsAppId(chatId),
+              senderId: redactWhatsAppId(senderId),
+            });
+            continue;
+          }
+        }
       }
 
       // Handle !fromMe messages (from other people) based on mode.
@@ -999,7 +791,7 @@ async function startSocket() {
           } catch {}
           continue;
         }
-        if (!matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR)) {
+        if (WHATSAPP_DM_POLICY !== 'pairing' && !matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR)) {
           try {
             console.log(JSON.stringify({
               event: 'ignored',
@@ -1013,132 +805,117 @@ async function startSocket() {
       }
 
       const messageContent = getMessageContent(msg);
-      const contextInfo = getContextInfo(messageContent);
-      const mentionedIds = Array.from(new Set((contextInfo?.mentionedJid || []).map(normalizeWhatsAppId).filter(Boolean)));
-      const quotedMessageId = contextInfo?.stanzaId || null;
-      const quotedParticipant = normalizeWhatsAppId(contextInfo?.participant || '') || null;
-      const quotedRemoteJid = normalizeWhatsAppId(contextInfo?.remoteJid || '') || null;
-      const hasQuotedMessage = !!contextInfo?.quotedMessage;
-
-      // Extract message body
-      let body = '';
-      let hasMedia = false;
-      let mediaType = '';
-      const mediaUrls = [];
-
-      if (messageContent.conversation) {
-        body = messageContent.conversation;
-      } else if (messageContent.extendedTextMessage?.text) {
-        body = messageContent.extendedTextMessage.text;
-      } else if (messageContent.imageMessage) {
-        body = messageContent.imageMessage.caption || '';
-        hasMedia = true;
-        mediaType = 'image';
+      if (messageContent.pollUpdateMessage) {
+        const pollUpdateMessage = messageContent.pollUpdateMessage;
+        const pollKey = pollUpdateMessage.pollCreationMessageKey || {
+          id: pollUpdateMessage.key?.id || msg.key.id,
+          remoteJid: chatId,
+          participant: senderId,
+        };
+        const pollCreation = messageStore.get(pollKey.id);
+        let aggregation = [];
+        let pollUpdates = [pollUpdateMessage];
         try {
-          const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-          const mime = messageContent.imageMessage.mimetype || 'image/jpeg';
-          const extMap = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
-          const ext = extMap[mime] || '.jpg';
-          mkdirSync(IMAGE_CACHE_DIR, { recursive: true });
-          const filePath = path.join(IMAGE_CACHE_DIR, `img_${randomBytes(6).toString('hex')}${ext}`);
-          writeFileSync(filePath, buf);
-          mediaUrls.push(filePath);
+          if (pollCreation) {
+            const meId = jidNormalizedUser(sock.user?.id || 'me');
+            const pollUpdate = pollUpdateForAggregation({
+              pollUpdateMessage,
+              pollUpdateMessageKey: msg.key,
+              pollCreation,
+              decryptPollVote,
+              getKeyAuthor,
+              meId,
+              pollCreatorJids: [
+                jidNormalizedUser(sock.user?.lid || ''),
+                jidNormalizedUser(sock.user?.id || ''),
+                getKeyAuthor(pollUpdateMessage.pollCreationMessageKey || pollKey, jidNormalizedUser(sock.user?.lid || '')),
+                getKeyAuthor(pollUpdateMessage.pollCreationMessageKey || pollKey, jidNormalizedUser(sock.user?.id || '')),
+              ],
+              voterJids: [
+                normalizeWhatsAppId(msg.key?.participant || ''),
+                normalizeWhatsAppId(msg.key?.remoteJid || chatId || ''),
+                normalizeWhatsAppId(senderId || ''),
+              ],
+            });
+            if (pollUpdate) pollUpdates = [pollUpdate];
+            aggregation = getAggregateVotesInPollMessage({
+              message: pollCreation.message,
+              pollUpdates,
+            });
+          }
         } catch (err) {
-          console.error('[bridge] Failed to download image:', err.message);
+          console.warn('[bridge] failed to aggregate poll upsert:', err.message);
         }
-      } else if (messageContent.videoMessage) {
-        body = messageContent.videoMessage.caption || '';
-        hasMedia = true;
-        mediaType = 'video';
-        try {
-          const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-          const mime = messageContent.videoMessage.mimetype || 'video/mp4';
-          const ext = mime.includes('mp4') ? '.mp4' : '.mkv';
-          mkdirSync(DOCUMENT_CACHE_DIR, { recursive: true });
-          const filePath = path.join(DOCUMENT_CACHE_DIR, `vid_${randomBytes(6).toString('hex')}${ext}`);
-          writeFileSync(filePath, buf);
-          mediaUrls.push(filePath);
-        } catch (err) {
-          console.error('[bridge] Failed to download video:', err.message);
-        }
-      } else if (messageContent.audioMessage || messageContent.pttMessage) {
-        hasMedia = true;
-        mediaType = messageContent.pttMessage ? 'ptt' : 'audio';
-        try {
-          const audioMsg = messageContent.pttMessage || messageContent.audioMessage;
-          const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-          const mime = audioMsg.mimetype || 'audio/ogg';
-          const ext = mime.includes('ogg') ? '.ogg' : mime.includes('mp4') ? '.m4a' : '.ogg';
-          mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
-          const filePath = path.join(AUDIO_CACHE_DIR, `aud_${randomBytes(6).toString('hex')}${ext}`);
-          writeFileSync(filePath, buf);
-          mediaUrls.push(filePath);
-        } catch (err) {
-          console.error('[bridge] Failed to download audio:', err.message);
-        }
-      } else if (messageContent.documentMessage) {
-        body = messageContent.documentMessage.caption || '';
-        hasMedia = true;
-        mediaType = 'document';
-        const fileName = messageContent.documentMessage.fileName || 'document';
-        try {
-          const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-          mkdirSync(DOCUMENT_CACHE_DIR, { recursive: true });
-          const safeFileName = path.basename(fileName).replace(/[^a-zA-Z0-9._-]/g, '_');
-          const filePath = path.join(DOCUMENT_CACHE_DIR, `doc_${randomBytes(6).toString('hex')}_${safeFileName}`);
-          writeFileSync(filePath, buf);
-          mediaUrls.push(filePath);
-        } catch (err) {
-          console.error('[bridge] Failed to download document:', err.message);
-        }
+        const selectedOptions = normalizePollUpdateOptions(aggregation, pollUpdates[0]);
+        logPollUpdateDiagnostic({
+          sourcePath: 'messages.upsert',
+          pollId: pollKey.id,
+          pollCreation,
+          pollUpdates,
+          selectedOptions,
+          aggregation,
+        });
+        enqueuePollUpdateEvent({
+          key: { ...pollKey, remoteJid: pollKey.remoteJid || chatId, participant: pollKey.participant || senderId },
+          update: { pollUpdates },
+          selectedOptions,
+          aggregation,
+        });
+        continue;
       }
 
-      // For media without caption, use a placeholder so the API message is never empty
-      if (hasMedia && !body) {
-        body = `[${mediaType} received]`;
-      }
+      const event = await extractBridgeEvent({
+        msg,
+        chatId,
+        senderId,
+        senderNumber,
+        botIds,
+        isGroup,
+        downloadMedia: async (mediaMsg) => downloadMediaMessage(mediaMsg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }),
+        cacheDirs: {
+          image: IMAGE_CACHE_DIR,
+          document: DOCUMENT_CACHE_DIR,
+          audio: AUDIO_CACHE_DIR,
+        },
+      });
+      event.fromOwner = fromOwner;
 
       // Ignore Hermes' own reply messages in self-chat mode to avoid loops.
-      if (msg.key.fromMe && ((REPLY_PREFIX && body.startsWith(REPLY_PREFIX)) || recentlySentIds.has(msg.key.id))) {
+      if (msg.key.fromMe && ((REPLY_PREFIX && event.body.startsWith(REPLY_PREFIX)) || recentlySentIds.has(msg.key.id))) {
         if (WHATSAPP_DEBUG) {
-          try { console.log(JSON.stringify({ event: 'ignored', reason: 'agent_echo', chatId, messageId: msg.key.id })); } catch {}
+          emitDebugEvent({
+            stage: 'ignored',
+            reason: 'agent_echo',
+            chatId: redactWhatsAppId(chatId),
+            messageId: msg.key.id,
+          });
         }
         continue;
       }
 
       // Skip empty messages
-      if (!body && !hasMedia) {
-        if (WHATSAPP_DEBUG) {
-          try { 
-            console.log(JSON.stringify({ event: 'ignored', reason: 'empty', chatId, messageKeys: Object.keys(msg.message || {}) })); 
-          } catch (err) {
-            console.error('Failed to log empty message event:', err);
-          }
-        }
+      if (!event.body && !event.hasMedia) {
+        emitDebugEvent({
+          stage: 'ignored',
+          reason: 'empty',
+          chatId: redactWhatsAppId(chatId),
+          messageKeys: Object.keys(msg.message || {}),
+        });
         continue;
       }
 
-      const event = {
-        messageId: msg.key.id,
-        chatId,
-        senderId,
-        senderName: msg.pushName || senderNumber,
-        chatName: isGroup ? (chatId.split('@')[0]) : (msg.pushName || senderNumber),
-        isGroup,
-        body,
-        hasMedia,
-        mediaType,
-        mediaUrls,
-        mentionedIds,
-        quotedMessageId,
-        quotedParticipant,
-        quotedRemoteJid,
-        hasQuotedMessage,
-        botIds,
-        timestamp: msg.messageTimestamp,
-      };
-
+      messageStore.remember(msg);
       messageQueue.push(event);
+      emitDebugEvent({
+        stage: 'queued',
+        chatId: redactWhatsAppId(chatId),
+        senderId: redactWhatsAppId(senderId),
+        fromOwner: !!fromOwner,
+        bodyLength: event.body.length,
+        hasMedia: event.hasMedia,
+        mediaType: event.mediaType,
+        queueLength: messageQueue.length,
+      });
       if (messageQueue.length > MAX_QUEUE_SIZE) {
         messageQueue.shift();
       }
@@ -1148,7 +925,7 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
-app.use(express.json({ limit: process.env.WHATSAPP_BRIDGE_JSON_LIMIT || '1mb' }));
+app.use(express.json());
 
 // Host-header validation — defends against DNS rebinding.
 // The bridge binds loopback-only (127.0.0.1) but a victim browser on
@@ -1193,18 +970,24 @@ app.post('/send', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, message, replyTo } = req.body;
-  if (!chatId || typeof message !== 'string') {
+  const { chatId, message, replyTo, callback } = req.body;
+  if (!chatId || !message) {
     return res.status(400).json({ error: 'chatId and message are required' });
   }
 
   try {
-    validateOutboundPayload(chatId, { text: message });
     const chunks = splitLongMessage(formatOutgoingMessage(message));
     const messageIds = [];
     for (let i = 0; i < chunks.length; i += 1) {
-      const sent = await sendWithTimeout(chatId, { text: chunks[i] });
+      const { content: payload, options } = buildTextSendPayload(chunks[i], {
+        chatId,
+        replyTo: i === 0 ? replyTo : undefined,
+        messageStore,
+      });
+      const sent = await sendWithTimeout(chatId, payload, options);
       trackSentMessageId(sent);
+      rememberSentMessage(sent, payload);
+      await storeOutboundMessageForRetry(sent, payload, callback);
       if (sent?.key?.id) messageIds.push(sent.key.id);
       if (chunks.length > 1 && i < chunks.length - 1) {
         await sleep(CHUNK_DELAY_MS);
@@ -1217,7 +1000,7 @@ app.post('/send', async (req, res) => {
       messageIds,
     });
   } catch (err) {
-    res.status(err.statusCode || 500).json({ error: err.message });
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1227,13 +1010,12 @@ app.post('/edit', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, messageId, message } = req.body;
-  if (!chatId || !messageId || typeof message !== 'string') {
+  const { chatId, messageId, message, callback } = req.body;
+  if (!chatId || !messageId || !message) {
     return res.status(400).json({ error: 'chatId, messageId, and message are required' });
   }
 
   try {
-    validateOutboundPayload(chatId, { text: message });
     const key = { id: messageId, fromMe: true, remoteJid: chatId };
     const chunks = splitLongMessage(formatOutgoingMessage(message));
     const messageIds = [];
@@ -1243,6 +1025,7 @@ app.post('/edit', async (req, res) => {
       for (let i = 1; i < chunks.length; i += 1) {
         const sent = await sendWithTimeout(chatId, { text: chunks[i] });
         trackSentMessageId(sent);
+        await storeOutboundMessageForRetry(sent, { text: chunks[i] }, callback);
         if (sent?.key?.id) messageIds.push(sent.key.id);
         if (i < chunks.length - 1) {
           await sleep(CHUNK_DELAY_MS);
@@ -1252,276 +1035,7 @@ app.post('/edit', async (req, res) => {
 
     res.json({ success: true, messageIds });
   } catch (err) {
-    res.status(err.statusCode || 500).json({ error: err.message });
-  }
-});
-
-// MIME type map and media type inference for /send-media
-const MIME_MAP = {
-  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
-  webp: 'image/webp', gif: 'image/gif',
-  mp4: 'video/mp4', mov: 'video/quicktime', avi: 'video/x-msvideo',
-  mkv: 'video/x-matroska', '3gp': 'video/3gpp',
-  pdf: 'application/pdf',
-  doc: 'application/msword',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-};
-
-const MAX_JPEG_THUMBNAIL_BYTES = parseInt(process.env.WHATSAPP_MAX_JPEG_THUMBNAIL_BYTES || '102400', 10);
-
-function inferMediaType(ext) {
-  if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) return 'image';
-  if (['mp4', 'mov', 'avi', 'mkv', '3gp'].includes(ext)) return 'video';
-  if (['ogg', 'opus', 'mp3', 'wav', 'm4a'].includes(ext)) return 'audio';
-  return 'document';
-}
-
-function imagePayloadFromPath(filePath, caption) {
-  if (!existsSync(filePath)) {
-    const err = new Error(`File not found: ${filePath}`);
-    err.statusCode = 404;
-    throw err;
-  }
-  const buffer = readFileSync(filePath);
-  const ext = filePath.toLowerCase().split('.').pop();
-  return {
-    image: buffer,
-    caption: caption || undefined,
-    mimetype: MIME_MAP[ext] || 'image/jpeg',
-  };
-}
-
-function isJpegBuffer(buffer) {
-  return Buffer.isBuffer(buffer)
-    && buffer.length >= 4
-    && buffer[0] === 0xff
-    && buffer[1] === 0xd8
-    && buffer[buffer.length - 2] === 0xff
-    && buffer[buffer.length - 1] === 0xd9;
-}
-
-function decodeOptionalJpegThumbnail({ thumbnailDataUrl, jpegThumbnailBase64 } = {}) {
-  const hasDataUrl = typeof thumbnailDataUrl === 'string' && thumbnailDataUrl.trim() !== '';
-  const hasBase64 = typeof jpegThumbnailBase64 === 'string' && jpegThumbnailBase64.trim() !== '';
-  if (!hasDataUrl && !hasBase64) return undefined;
-  if (hasDataUrl && hasBase64) {
-    const err = new Error('Provide only one thumbnail field: thumbnailDataUrl or jpegThumbnailBase64');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  let base64;
-  if (hasDataUrl) {
-    const match = thumbnailDataUrl.trim().match(/^data:image\/(?:jpeg|jpg);base64,([A-Za-z0-9+/=\r\n]+)$/i);
-    if (!match) {
-      const err = new Error('thumbnailDataUrl must be a JPEG data URL: data:image/jpeg;base64,...');
-      err.statusCode = 400;
-      throw err;
-    }
-    base64 = match[1];
-  } else {
-    base64 = jpegThumbnailBase64.trim();
-    if (base64.startsWith('data:')) {
-      const err = new Error('jpegThumbnailBase64 must contain raw base64 only; use thumbnailDataUrl for data URLs');
-      err.statusCode = 400;
-      throw err;
-    }
-    if (!/^[A-Za-z0-9+/=\r\n]+$/.test(base64)) {
-      const err = new Error('jpegThumbnailBase64 must be valid base64');
-      err.statusCode = 400;
-      throw err;
-    }
-  }
-
-  const buffer = Buffer.from(base64.replace(/\s/g, ''), 'base64');
-  if (!buffer.length || !isJpegBuffer(buffer)) {
-    const err = new Error('thumbnail must decode to a JPEG image');
-    err.statusCode = 400;
-    throw err;
-  }
-  if (buffer.length > MAX_JPEG_THUMBNAIL_BYTES) {
-    const err = new Error(`thumbnail JPEG is too large: ${buffer.length} bytes > ${MAX_JPEG_THUMBNAIL_BYTES} bytes`);
-    err.statusCode = 413;
-    throw err;
-  }
-  return buffer;
-}
-
-function optionalPositiveInteger(value, fieldName) {
-  if (value === undefined || value === null || value === '') return undefined;
-  const number = Number(value);
-  if (!Number.isInteger(number) || number < 1) {
-    const err = new Error(`${fieldName} must be a positive integer`);
-    err.statusCode = 400;
-    throw err;
-  }
-  return number;
-}
-
-function pdfDocumentMetadata({ title, pageCount, thumbnailWidth, thumbnailHeight } = {}) {
-  const metadata = {};
-  if (typeof title === 'string' && title.trim()) metadata.title = title.trim();
-  const normalizedPageCount = optionalPositiveInteger(pageCount, 'pageCount');
-  const normalizedThumbnailWidth = optionalPositiveInteger(thumbnailWidth, 'thumbnailWidth');
-  const normalizedThumbnailHeight = optionalPositiveInteger(thumbnailHeight, 'thumbnailHeight');
-  if (normalizedPageCount !== undefined) metadata.pageCount = normalizedPageCount;
-  if (normalizedThumbnailWidth !== undefined) metadata.thumbnailWidth = normalizedThumbnailWidth;
-  if (normalizedThumbnailHeight !== undefined) metadata.thumbnailHeight = normalizedThumbnailHeight;
-  return metadata;
-}
-
-function buildSendMediaPayload({ filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64, title, pageCount, thumbnailWidth, thumbnailHeight }) {
-  if (!filePath || !existsSync(filePath)) {
-    const err = new Error(`File not found: ${filePath || '<missing filePath>'}`);
-    err.statusCode = 404;
-    throw err;
-  }
-
-  const buffer = readFileSync(filePath);
-  const ext = filePath.toLowerCase().split('.').pop();
-  const type = mediaType || inferMediaType(ext);
-
-  switch (type) {
-    case 'image':
-      return { image: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'image/jpeg' };
-    case 'video':
-      return { video: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'video/mp4' };
-    case 'document':
-    default: {
-      const msgPayload = {
-        document: buffer,
-        fileName: fileName || path.basename(filePath),
-        caption: caption || undefined,
-        mimetype: MIME_MAP[ext] || 'application/octet-stream',
-      };
-      if (msgPayload.mimetype === 'application/pdf') {
-        Object.assign(msgPayload, pdfDocumentMetadata({ title, pageCount, thumbnailWidth, thumbnailHeight }));
-      }
-      const jpegThumbnail = decodeOptionalJpegThumbnail({ thumbnailDataUrl, jpegThumbnailBase64 });
-      if (jpegThumbnail) msgPayload.jpegThumbnail = jpegThumbnail;
-      return msgPayload;
-    }
-  }
-}
-
-async function sendMediaGroup(chatId, items, caption) {
-  if (!Array.isArray(items) || items.length < 2) {
-    const err = new Error('send-media-group requires at least two media items');
-    err.statusCode = 400;
-    throw err;
-  }
-  if (items.some(item => (item.mediaType || 'image') !== 'image')) {
-    const err = new Error('send-media-group currently supports image items only');
-    err.statusCode = 422;
-    throw err;
-  }
-  for (const item of items) {
-    if (!item?.filePath || !existsSync(item.filePath)) {
-      const err = new Error(`File not found: ${item?.filePath || '<missing filePath>'}`);
-      err.statusCode = 404;
-      throw err;
-    }
-  }
-
-  return enqueueSend(async () => {
-    const album = generateWAMessageFromContent(
-      chatId,
-      proto.Message.fromObject({
-        albumMessage: {
-          expectedImageCount: items.length,
-          expectedVideoCount: 0,
-        },
-      }),
-      { userJid: sock.user?.id }
-    );
-
-    const imageMessages = [];
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      const msgPayload = imagePayloadFromPath(item.filePath, index === 0 ? caption : '');
-      const imageMessage = await generateWAMessage(
-        chatId,
-        msgPayload,
-        {
-          logger,
-          userJid: sock.user?.id,
-          upload: sock.waUploadToServer,
-        }
-      );
-      imageMessage.message.messageContextInfo = {
-        ...(imageMessage.message.messageContextInfo || {}),
-        messageAssociation: {
-          associationType: proto.MessageAssociation.AssociationType.MEDIA_ALBUM,
-          parentMessageKey: album.key,
-          messageIndex: index,
-        },
-      };
-      imageMessages.push(imageMessage);
-    }
-
-    const imageMessageIds = imageMessages.map(msg => msg?.key?.id).filter(Boolean);
-    const messageIds = [album.key.id, ...imageMessageIds].filter(Boolean);
-    const confirmationPromise = waitForMessageConfirmations(imageMessageIds, MEDIA_GROUP_CONFIRM_TIMEOUT_MS);
-
-    logBridgeEvent('send-media-group-relay-start', {
-      chatId,
-      media_count: items.length,
-      media_group: true,
-      single_bubble: true,
-      albumMessageId: album.key.id,
-      imageMessageIds,
-      confirm_timeout_ms: MEDIA_GROUP_CONFIRM_TIMEOUT_MS,
-    });
-
-    await relayMessageRawWithTimeout(chatId, album.message, { messageId: album.key.id });
-    trackSentMessageId(album);
-    if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
-
-    for (const imageMessage of imageMessages) {
-      await relayMessageRawWithTimeout(chatId, imageMessage.message, { messageId: imageMessage.key.id });
-      trackSentMessageId(imageMessage);
-      if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
-    }
-
-    const confirmation = await confirmationPromise;
-    return { albumMessageId: album.key.id, messageIds, imageMessageIds, confirmed: true, confirmation };
-  });
-}
-
-// Send multiple images as a native WhatsApp album/media group. If the bridge or
-// upstream Baileys call fails, callers receive an error and must not decompose
-// the artifact into per-image fallback messages.
-app.post('/send-media-group', async (req, res) => {
-  if (!sock || connectionState !== 'connected') {
-    return res.status(503).json({ error: 'Not connected to WhatsApp' });
-  }
-
-  const { chatId, items, caption } = req.body;
-  if (!chatId || !Array.isArray(items)) {
-    return res.status(400).json({ error: 'chatId and items are required' });
-  }
-
-  try {
-    const result = await sendMediaGroup(chatId, items, caption || '');
-    logBridgeEvent('send-media-group-confirmed', { chatId, media_count: items.length, media_group: true, single_bubble: true, messageIds: result.messageIds, confirmation: result.confirmation });
-    res.json({ success: true, confirmed: true, accepted: true, mediaGroup: true, media_count: items.length, ...result });
-  } catch (err) {
-    const timedOut = /confirmation timed out/i.test(err.message);
-    const status = err.statusCode || (timedOut ? 504 : 500);
-    const body = {
-      error: timedOut ? 'media group not supported/confirmed' : err.message,
-      detail: err.message,
-      mediaGroup: true,
-      media_count: Array.isArray(items) ? items.length : 0,
-      confirmed: false,
-      accepted: false,
-      retryable: timedOut || status >= 500,
-      confirmation: err.confirmation || null,
-      supported: status < 500 && !timedOut,
-    };
-    logBridgeEvent('send-media-group-failed', { chatId, single_bubble: true, ...body });
-    res.status(status).json(body);
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1531,7 +1045,7 @@ app.post('/send-media', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, filePath, mediaType, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64, title, pageCount, thumbnailWidth, thumbnailHeight } = req.body;
+  const { chatId, filePath, mediaType, caption, fileName, callback } = req.body;
   if (!chatId || !filePath) {
     return res.status(400).json({ error: 'chatId and filePath are required' });
   }
@@ -1547,6 +1061,39 @@ app.post('/send-media', async (req, res) => {
     let msgPayload;
 
     switch (type) {
+      case 'image':
+        if (ext === 'gif') {
+          // WhatsApp's native animated-GIF UX is an MP4 video payload with
+          // gifPlayback=true. Convert when ffmpeg is available; otherwise fall
+          // back to a truthful image/gif send instead of mislabeling GIF bytes
+          // as video/mp4.
+          let tmpGifMp4 = null;
+          try {
+            tmpGifMp4 = path.join(tmpdir(), `hermes_gif_${randomBytes(6).toString('hex')}.mp4`);
+            execFileSync(
+              'ffmpeg',
+              ['-y', '-i', filePath, '-movflags', 'faststart', '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', tmpGifMp4],
+              { timeout: 30000, stdio: 'pipe' }
+            );
+            msgPayload = {
+              video: readFileSync(tmpGifMp4),
+              caption: caption || undefined,
+              mimetype: 'video/mp4',
+              gifPlayback: true,
+            };
+          } catch (gifErr) {
+            console.warn('[bridge] gif conversion failed, sending as image/gif:', gifErr.message);
+            msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
+          } finally {
+            try { if (tmpGifMp4 && existsSync(tmpGifMp4)) unlinkSync(tmpGifMp4); } catch (_) {}
+          }
+        } else {
+          msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
+        }
+        break;
+      case 'video':
+        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: type, caption, fileName });
+        break;
       case 'audio': {
         // WhatsApp only renders a native voice bubble (ptt) when the file is ogg/opus.
         // If the caller passes mp3, wav, m4a etc. (e.g. from Edge TTS / NeuTTS),
@@ -1558,8 +1105,9 @@ app.post('/send-media', async (req, res) => {
         if (needsConversion) {
           tmpPath = path.join(tmpdir(), `hermes_voice_${randomBytes(6).toString('hex')}.ogg`);
           try {
-            execSync(
-              `ffmpeg -y -i ${JSON.stringify(filePath)} -ar 48000 -ac 1 -c:a libopus ${JSON.stringify(tmpPath)}`,
+            execFileSync(
+              'ffmpeg',
+              ['-y', '-i', filePath, '-ar', '48000', '-ac', '1', '-c:a', 'libopus', tmpPath],
               { timeout: 30000, stdio: 'pipe' }
             );
             audioBuffer = readFileSync(tmpPath);
@@ -1575,21 +1123,67 @@ app.post('/send-media', async (req, res) => {
         msgPayload = { audio: audioBuffer, mimetype: audioMime, ptt: audioExt === 'ogg' || audioExt === 'opus' };
         break;
       }
+      case 'document':
       default:
-        msgPayload = buildSendMediaPayload({ filePath, mediaType: type, caption, fileName, thumbnailDataUrl, jpegThumbnailBase64, title, pageCount, thumbnailWidth, thumbnailHeight });
+        msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: 'document', caption, fileName });
         break;
     }
 
-    const thumbnailIncluded = Buffer.isBuffer(msgPayload?.jpegThumbnail);
-    const documentMetadataFields = ['title', 'pageCount', 'thumbnailWidth', 'thumbnailHeight']
-      .filter(field => Object.prototype.hasOwnProperty.call(msgPayload || {}, field));
     const sent = await sendWithTimeout(chatId, msgPayload);
-
     trackSentMessageId(sent);
-
-    res.json({ success: true, messageId: sent?.key?.id, thumbnailIncluded, documentMetadataFields });
+    rememberSentMessage(sent, msgPayload);
+    await storeOutboundMessageForRetry(sent, msgPayload, callback);
+    res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
-    res.status(err.statusCode || 500).json({ error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Send poll primitive. Approval UX is intentionally not wired here; gateway
+// approvals need text fallback and explicit confirmation semantics above this
+// low-level transport helper.
+app.post('/send-poll', async (req, res) => {
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+
+  const { chatId, question, options, selectableCount, callback } = req.body;
+  if (!chatId || !question || !Array.isArray(options)) {
+    return res.status(400).json({ error: 'chatId, question, and options are required' });
+  }
+
+  try {
+    const payload = buildPollPayload({ question, options, selectableCount });
+    const sent = await sendWithTimeout(chatId, payload);
+    trackSentMessageId(sent);
+    rememberSentMessage(sent, payload);
+    await storeOutboundMessageForRetry(sent, payload, callback);
+    res.json({ success: true, messageId: sent?.key?.id });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Send native WhatsApp location pin
+app.post('/send-location', async (req, res) => {
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+
+  const { chatId, latitude, longitude, name, address, callback } = req.body;
+  if (!chatId || latitude === undefined || longitude === undefined) {
+    return res.status(400).json({ error: 'chatId, latitude, and longitude are required' });
+  }
+
+  try {
+    const payload = buildLocationPayload({ latitude, longitude, name, address });
+    const sent = await sendWithTimeout(chatId, payload);
+    trackSentMessageId(sent);
+    rememberSentMessage(sent, payload);
+    await storeOutboundMessageForRetry(sent, payload, callback);
+    res.json({ success: true, messageId: sent?.key?.id });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
   }
 });
 
@@ -1610,29 +1204,27 @@ app.post('/typing', async (req, res) => {
   }
 });
 
-// List participating groups (loopback-only via Host validation above). Useful for
-// resolving human group names to WhatsApp JIDs when configuring local routing.
-app.get('/groups', async (req, res) => {
+// Mark an inbound message as read only after the Python adapter has accepted
+// it through the authoritative DM/group/mention intake policy.
+app.post('/read', async (req, res) => {
   if (!sock || connectionState !== 'connected') {
-    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+    return res.status(503).json({ error: 'Not connected' });
+  }
+
+  const receiptKeys = inboundReadReceiptKeys({
+    key: req.body?.key,
+    enabled: SEND_READ_RECEIPTS,
+  });
+  if (receiptKeys.length === 0) {
+    return res.json({ success: true, marked: false });
   }
 
   try {
-    const groups = await sock.groupFetchAllParticipating();
-    const payload = Object.entries(groups).map(([id, metadata]) => ({
-      id,
-      subject: metadata.subject,
-      owner: metadata.owner || '',
-      announce: !!metadata.announce,
-      restrict: !!metadata.restrict,
-      isCommunity: !!metadata.isCommunity,
-      isCommunityAnnounce: !!metadata.isCommunityAnnounce,
-      linkedParent: metadata.linkedParent || '',
-      participantsCount: Array.isArray(metadata.participants) ? metadata.participants.length : 0,
-    })).sort((a, b) => String(a.subject || '').localeCompare(String(b.subject || '')));
-    res.json(payload);
+    await sock.readMessages(receiptKeys);
+    return res.json({ success: true, marked: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.warn('[bridge] failed to send read receipt:', err.message);
+    return res.status(500).json({ error: 'Failed to send read receipt' });
   }
 });
 
@@ -1668,17 +1260,45 @@ app.get('/health', (req, res) => {
     queueLength: messageQueue.length,
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
+    sendReadReceipts: SEND_READ_RECEIPTS,
   });
 });
 
+
+if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
+  Object.assign(globalThis, {
+    __hermesWhatsAppBridgeTest: {
+      storeOutboundMessageForRetry,
+      getStoredMessageForRetry,
+      validateOutboundPayload,
+      callbackPayloadFromAsyncError,
+      handleAsyncProviderUpdate,
+      signCallbackPayload,
+      retryMessageStore,
+    },
+  });
+}
+
 // Start
-if (!BRIDGE_TEST_MODE && PAIR_ONLY) {
+if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
+  // Test mode: expose helpers without connecting to WhatsApp or binding HTTP.
+} else if (PAIR_ONLY) {
   // Pair-only mode: just connect, show QR, save creds, exit. No HTTP server.
-  console.log('📱 WhatsApp pairing mode');
-  console.log(`📁 Session: ${SESSION_DIR}`);
-  console.log();
-  startSocket();
-} else if (!BRIDGE_TEST_MODE) {
+  if (PAIR_JSON) {
+    emitPairEvent({ event: 'started', session: SESSION_DIR });
+  } else {
+    console.log('📱 WhatsApp pairing mode');
+    console.log(`📁 Session: ${SESSION_DIR}`);
+    console.log();
+  }
+  startSocket().catch((err) => {
+    emitPairEvent({ event: 'error', error: err?.message || String(err) });
+    if (!PAIR_JSON) {
+      console.error(err);
+    }
+    process.exit(1);
+  });
+} else {
   app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
     console.log(`📁 Session stored in: ${SESSION_DIR}`);
@@ -1686,35 +1306,17 @@ if (!BRIDGE_TEST_MODE && PAIR_ONLY) {
       console.log(`🔒 Allowed users: ${Array.from(ALLOWED_USERS).join(', ')}`);
     } else if (WHATSAPP_MODE === 'self-chat') {
       console.log(`🔒 Self-chat mode — only your own messages to yourself are processed.`);
+    } else if (WHATSAPP_MODE === 'bot' && WHATSAPP_DM_POLICY === 'pairing') {
+      console.log(`🤝 WHATSAPP_DM_POLICY=pairing — unknown DMs are forwarded for gateway pairing.`);
     } else {
       console.log(`🔒 No WHATSAPP_ALLOWED_USERS set — incoming messages are rejected.`);
       console.log(`   Set WHATSAPP_ALLOWED_USERS=<phone> to authorize specific users,`);
       console.log(`   or WHATSAPP_ALLOWED_USERS=* for an explicit open bot.`);
     }
+    if (WHATSAPP_MODE === 'bot' && FORWARD_OWNER_MESSAGES) {
+      console.log(`👤 WHATSAPP_FORWARD_OWNER_MESSAGES=true — owner-typed messages will be forwarded with fromOwner:true`);
+    }
     console.log();
     startSocket();
   });
 }
-
-export {
-  noteMessageConfirmation,
-  waitForMessageConfirmations,
-  confirmationIsPositive,
-  loadForwardRules,
-  loadIgnoredChatIds,
-  isIgnoredChat,
-  decodeOptionalJpegThumbnail,
-  buildSendMediaPayload,
-  buildSocketConfig,
-  proto,
-  retryStorePath,
-  storeOutboundMessageForRetry,
-  getStoredMessageForRetry,
-  validateOutboundPayload,
-  validateRelayMessage,
-  getBridgeEventsForTest,
-  resetBridgeEventsForTest,
-  copyMessageWithPrefix,
-  setBridgeTestSocket,
-  app,
-};
