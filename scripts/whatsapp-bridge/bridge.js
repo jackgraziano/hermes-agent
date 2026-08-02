@@ -19,7 +19,7 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser, proto } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser, generateWAMessage, generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
@@ -137,6 +137,8 @@ const CALLBACK_SECRET = String(process.env.HERMES_WHATSAPP_CALLBACK_SECRET || ''
 const CALLBACK_SPOOL_DIR = process.env.HERMES_WHATSAPP_CALLBACK_SPOOL_DIR
   || path.join(path.dirname(SESSION_DIR), 'callback-spool');
 const CALLBACK_TIMEOUT_MS = parseInt(process.env.HERMES_WHATSAPP_CALLBACK_TIMEOUT_MS || '8000', 10);
+const MEDIA_GROUP_CONFIRM_TIMEOUT_MS = parseInt(process.env.HERMES_WHATSAPP_MEDIA_GROUP_CONFIRM_TIMEOUT_MS || '45000', 10);
+const MEDIA_GROUP_ITEM_DELAY_MS = parseInt(process.env.HERMES_WHATSAPP_MEDIA_GROUP_ITEM_DELAY_MS || '150', 10);
 
 
 // --- Send queue: serialise all sock.sendMessage() calls across concurrent
@@ -166,6 +168,23 @@ function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT
   });
   return enqueueSend(() =>
     Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
+      .finally(() => clearTimeout(timer))
+  );
+}
+
+function relayMessageRawWithTimeout(chatId, message, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
+  if (!validateOutboundPayload(message)) {
+    return Promise.reject(new Error('refusing to relay empty outbound WhatsApp payload'));
+  }
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`relayMessage timed out after ${timeoutMs / 1000}s`)),
+      timeoutMs,
+    );
+  });
+  return enqueueSend(() =>
+    Promise.race([sock.relayMessage(chatId, message, options), timeoutPromise])
       .finally(() => clearTimeout(timer))
   );
 }
@@ -424,6 +443,106 @@ const recentlySentIds = createOutboundIdTracker(512);
 const recentlyProcessedPollUpdates = createOutboundIdTracker(512);
 const messageStore = createBoundedMessageStore(512);
 
+// ACK/receipt observability for outgoing sends. For group chats Baileys usually
+// emits message-receipt.update (participant receipt) instead of messages.update
+// status, so media-group confirmation must listen to both.
+const latestMessageConfirmations = new Map();
+const pendingMessageConfirmations = new Map();
+
+function confirmationIsPositive(evidence) {
+  if (!evidence) return false;
+  if (evidence.status >= proto.WebMessageInfo.Status.SERVER_ACK) return true;
+  if (evidence.receiptTimestamp || evidence.readTimestamp || evidence.playedTimestamp) return true;
+  return false;
+}
+
+function confirmationSnapshot(waiter) {
+  return {
+    confirmed: Object.keys(waiter.confirmed),
+    pending: Array.from(waiter.pending),
+    events: waiter.events,
+  };
+}
+
+function unregisterConfirmationWaiter(waiter) {
+  for (const id of waiter.ids) {
+    const set = pendingMessageConfirmations.get(id);
+    if (!set) continue;
+    set.delete(waiter);
+    if (set.size === 0) pendingMessageConfirmations.delete(id);
+  }
+}
+
+function maybeFinishConfirmationWaiter(waiter) {
+  if (waiter.done) return;
+  if (waiter.errors.length) {
+    waiter.done = true;
+    clearTimeout(waiter.timer);
+    unregisterConfirmationWaiter(waiter);
+    const err = new Error(`message confirmation failed for ${waiter.errors[0].id}: ${waiter.errors[0].error || waiter.errors[0].status}`);
+    err.confirmation = confirmationSnapshot(waiter);
+    waiter.reject(err);
+    return;
+  }
+  if (waiter.pending.size === 0) {
+    waiter.done = true;
+    clearTimeout(waiter.timer);
+    unregisterConfirmationWaiter(waiter);
+    waiter.resolve(confirmationSnapshot(waiter));
+  }
+}
+
+function noteMessageConfirmation(messageId, evidence = {}) {
+  if (!messageId) return;
+  const normalized = String(messageId);
+  const event = { id: normalized, at: Date.now(), ...evidence };
+  latestMessageConfirmations.set(normalized, event);
+  if (latestMessageConfirmations.size > 500) {
+    const first = latestMessageConfirmations.keys().next().value;
+    latestMessageConfirmations.delete(first);
+  }
+  emitBridgeEvent({ event: 'message_confirmation', messageId: normalized, ...event });
+  const waiters = pendingMessageConfirmations.get(normalized);
+  if (!waiters) return;
+  for (const waiter of Array.from(waiters)) {
+    waiter.events.push(event);
+    if (event.status === proto.WebMessageInfo.Status.ERROR || event.error) {
+      waiter.errors.push(event);
+    } else if (confirmationIsPositive(event)) {
+      waiter.pending.delete(normalized);
+      waiter.confirmed[normalized] = event;
+    }
+    maybeFinishConfirmationWaiter(waiter);
+  }
+}
+
+function waitForMessageConfirmations(ids, timeoutMs = MEDIA_GROUP_CONFIRM_TIMEOUT_MS) {
+  const wanted = Array.from(new Set((ids || []).filter(Boolean).map(String)));
+  if (!wanted.length) return Promise.resolve({ confirmed: [], pending: [], events: [] });
+  return new Promise((resolve, reject) => {
+    const waiter = { ids: wanted, pending: new Set(wanted), confirmed: {}, events: [], errors: [], done: false, resolve, reject, timer: null };
+    for (const id of wanted) {
+      if (!pendingMessageConfirmations.has(id)) pendingMessageConfirmations.set(id, new Set());
+      pendingMessageConfirmations.get(id).add(waiter);
+      const existing = latestMessageConfirmations.get(id);
+      if (confirmationIsPositive(existing)) {
+        waiter.pending.delete(id);
+        waiter.confirmed[id] = existing;
+        waiter.events.push(existing);
+      }
+    }
+    waiter.timer = setTimeout(() => {
+      if (waiter.done) return;
+      waiter.done = true;
+      unregisterConfirmationWaiter(waiter);
+      const err = new Error(`message confirmation timed out after ${timeoutMs}ms`);
+      err.confirmation = confirmationSnapshot(waiter);
+      reject(err);
+    }, timeoutMs);
+    maybeFinishConfirmationWaiter(waiter);
+  });
+}
+
 function normalizePollUpdateOptions(aggregation, pollUpdateMessage, meId) {
   const selected = [];
   for (const option of aggregation || []) {
@@ -530,6 +649,12 @@ function rememberSentId(id) {
 let sock = null;
 let connectionState = 'disconnected';
 
+function setBridgeTestSocket(mockSock, state = 'connected') {
+  if (process.env.HERMES_WHATSAPP_BRIDGE_TEST !== '1') throw new Error('setBridgeTestSocket is test-only');
+  sock = mockSock;
+  connectionState = state;
+}
+
 function emitPairEvent(event) {
   if (!PAIR_JSON) return;
   try {
@@ -617,6 +742,14 @@ async function startSocket() {
 
   sock.ev.on('messages.update', async (updates) => {
     for (const { key, update } of updates || []) {
+      if (key?.fromMe && key?.id && (update?.status !== undefined || update?.error)) {
+        noteMessageConfirmation(key.id, {
+          source: 'messages.update',
+          chatId: key.remoteJid,
+          status: update.status,
+          error: update.error,
+        });
+      }
       await handleAsyncProviderUpdate({ key, update });
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
@@ -670,6 +803,20 @@ async function startSocket() {
 
   sock.ev.on('message-receipt.update', async (updates) => {
     for (const update of updates || []) {
+      const key = update?.key || update;
+      const id = key?.id || update?.id || update?.messageId;
+      if (id) {
+        noteMessageConfirmation(id, {
+          source: 'message-receipt.update',
+          chatId: key?.remoteJid || update?.remoteJid,
+          participant: update?.participant || update?.userJid,
+          receiptTimestamp: update?.receiptTimestamp,
+          readTimestamp: update?.readTimestamp,
+          playedTimestamp: update?.playedTimestamp,
+          status: update?.status,
+          error: update?.error,
+        });
+      }
       await handleAsyncProviderUpdate(update);
     }
   });
@@ -925,6 +1072,11 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
+const registeredRoutes = [];
+function registerPost(pathname, ...handlers) {
+  registeredRoutes.push(`POST ${pathname}`);
+  return app.post(pathname, ...handlers);
+}
 app.use(express.json());
 
 // Host-header validation — defends against DNS rebinding.
@@ -1036,6 +1188,120 @@ app.post('/edit', async (req, res) => {
     res.json({ success: true, messageIds });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+
+function imagePayloadFromPath(filePath, caption = '') {
+  const buffer = readFileSync(filePath);
+  const ext = filePath.toLowerCase().split('.').pop();
+  return mediaPayloadForFile({ buffer, filePath, mediaType: 'image', caption });
+}
+
+async function sendMediaGroup(chatId, items, caption = '', callback = null) {
+  if (!chatId || typeof chatId !== 'string' || !chatId.includes('@')) {
+    const err = new Error('valid chatId is required');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!Array.isArray(items) || items.length < 2) {
+    const err = new Error('send-media-group requires at least two media items');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (items.some(item => (item?.mediaType || item?.media_type || 'image') !== 'image')) {
+    const err = new Error('send-media-group currently supports image items only');
+    err.statusCode = 422;
+    throw err;
+  }
+  for (const item of items) {
+    if (!item?.filePath || !existsSync(item.filePath)) {
+      const err = new Error(`File not found: ${item?.filePath || '<missing filePath>'}`);
+      err.statusCode = 404;
+      throw err;
+    }
+  }
+
+  const album = generateWAMessageFromContent(
+    chatId,
+    proto.Message.fromObject({ albumMessage: { expectedImageCount: items.length, expectedVideoCount: 0 } }),
+    { userJid: sock.user?.id }
+  );
+  const imageMessages = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    const imageMessage = await generateWAMessage(
+      chatId,
+      imagePayloadFromPath(item.filePath, index === 0 ? caption : ''),
+      { logger, userJid: sock.user?.id, upload: sock.waUploadToServer }
+    );
+    imageMessage.message.messageContextInfo = {
+      ...(imageMessage.message.messageContextInfo || {}),
+      messageAssociation: {
+        associationType: proto.MessageAssociation.AssociationType.MEDIA_ALBUM,
+        parentMessageKey: album.key,
+        messageIndex: index,
+      },
+    };
+    imageMessages.push(imageMessage);
+  }
+
+  const imageMessageIds = imageMessages.map(msg => msg?.key?.id).filter(Boolean);
+  const messageIds = [album.key.id, ...imageMessageIds].filter(Boolean);
+  const confirmationPromise = waitForMessageConfirmations(imageMessageIds, MEDIA_GROUP_CONFIRM_TIMEOUT_MS);
+  // Attach a rejection handler immediately: image upload/relay can take longer
+  // than the ACK timeout, and Node would otherwise report an unhandled rejection
+  // before we await it after the relays finish.
+  confirmationPromise.catch(() => {});
+
+  await storeOutboundMessageForRetry(album, album.message, callback);
+  for (const imageMessage of imageMessages) {
+    await storeOutboundMessageForRetry(imageMessage, imageMessage.message, callback);
+  }
+
+  emitBridgeEvent({ event: 'send_media_group_relay_start', chatId: redactWhatsAppId(chatId), media_count: items.length, albumMessageId: album.key.id, imageMessageIds });
+  await relayMessageRawWithTimeout(chatId, album.message, { messageId: album.key.id });
+  trackSentMessageId(album);
+  if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
+  for (const imageMessage of imageMessages) {
+    await relayMessageRawWithTimeout(chatId, imageMessage.message, { messageId: imageMessage.key.id });
+    trackSentMessageId(imageMessage);
+    if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
+  }
+  const confirmation = await confirmationPromise;
+  return { albumMessageId: album.key.id, messageIds, imageMessageIds, confirmed: true, confirmation };
+}
+
+// Send multiple images as a native WhatsApp album/media group. No fallback to
+// separate images or empty text is allowed: callers receive an explicit error.
+registerPost('/send-media-group', async (req, res) => {
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+  const { chatId, items, caption, callback } = req.body;
+  if (!chatId || !Array.isArray(items)) {
+    return res.status(400).json({ error: 'chatId and items are required' });
+  }
+  try {
+    const result = await sendMediaGroup(chatId, items, caption || '', callback || null);
+    emitBridgeEvent({ event: 'send_media_group_confirmed', chatId: redactWhatsAppId(chatId), media_count: items.length, messageIds: result.messageIds });
+    res.json({ success: true, confirmed: true, accepted: true, mediaGroup: true, media_count: items.length, ...result });
+  } catch (err) {
+    const timedOut = /confirmation timed out/i.test(err.message);
+    const status = err.statusCode || (timedOut ? 504 : 500);
+    const body = {
+      error: timedOut ? 'media group not supported/confirmed' : err.message,
+      detail: err.message,
+      mediaGroup: true,
+      media_count: Array.isArray(items) ? items.length : 0,
+      confirmed: false,
+      accepted: false,
+      retryable: timedOut || status >= 500,
+      confirmation: err.confirmation || null,
+      supported: status < 500 && !timedOut,
+    };
+    emitBridgeEvent({ event: 'send_media_group_failed', chatId: redactWhatsAppId(chatId), ...body });
+    res.status(status).json(body);
   }
 });
 
@@ -1260,15 +1526,24 @@ app.get('/chat/:id', async (req, res) => {
   });
 });
 
-// Health check
-app.get('/health', (req, res) => {
-  res.json({
+function healthPayload() {
+  return {
     status: connectionState,
     queueLength: messageQueue.length,
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
     sendReadReceipts: SEND_READ_RECEIPTS,
-  });
+    capabilities: {
+      media_group_v1: true,
+      retry_store_v1: true,
+      empty_message_fail_closed: true,
+    },
+  };
+}
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json(healthPayload());
 });
 
 
@@ -1282,6 +1557,13 @@ if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
       handleAsyncProviderUpdate,
       signCallbackPayload,
       retryMessageStore,
+      app,
+      healthPayload,
+      setBridgeTestSocket,
+      sendMediaGroup,
+      relayMessageRawWithTimeout,
+      noteMessageConfirmation,
+      registeredRoutes,
     },
   });
 }
