@@ -176,6 +176,13 @@ function relayMessageRawWithTimeout(chatId, message, options = {}, timeoutMs = S
   if (!validateOutboundPayload(message)) {
     return Promise.reject(new Error('refusing to relay empty outbound WhatsApp payload'));
   }
+  return enqueueSend(() => relayMessageRawNowWithTimeout(chatId, message, options, timeoutMs));
+}
+
+function relayMessageRawNowWithTimeout(chatId, message, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
+  if (!validateOutboundPayload(message)) {
+    return Promise.reject(new Error('refusing to relay empty outbound WhatsApp payload'));
+  }
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(
@@ -183,10 +190,8 @@ function relayMessageRawWithTimeout(chatId, message, options = {}, timeoutMs = S
       timeoutMs,
     );
   });
-  return enqueueSend(() =>
-    Promise.race([sock.relayMessage(chatId, message, options), timeoutPromise])
-      .finally(() => clearTimeout(timer))
-  );
+  return Promise.race([sock.relayMessage(chatId, message, options), timeoutPromise])
+    .finally(() => clearTimeout(timer));
 }
 
 function formatOutgoingMessage(message) {
@@ -655,6 +660,34 @@ function setBridgeTestSocket(mockSock, state = 'connected') {
   connectionState = state;
 }
 
+function handleMessageReceiptUpdates(updates) {
+  const jobs = [];
+  for (const update of updates || []) {
+    const key = update?.key || update;
+    const receipt = update?.receipt || {};
+    const id = key?.id || update?.id || update?.messageId;
+    if (id) {
+      noteMessageConfirmation(id, {
+        source: 'message-receipt.update',
+        chatId: key?.remoteJid || update?.remoteJid,
+        participant: receipt?.userJid || update?.participant || update?.userJid,
+        receiptTimestamp: receipt?.receiptTimestamp ?? update?.receiptTimestamp,
+        readTimestamp: receipt?.readTimestamp ?? update?.readTimestamp,
+        playedTimestamp: receipt?.playedTimestamp ?? update?.playedTimestamp,
+        status: update?.status,
+        error: update?.error,
+      });
+    }
+    jobs.push(handleAsyncProviderUpdate(update));
+  }
+  return Promise.all(jobs);
+}
+
+function installBridgeSocketListeners(targetSock = sock) {
+  if (!targetSock?.ev?.on) return;
+  targetSock.ev.on('message-receipt.update', handleMessageReceiptUpdates);
+}
+
 function emitPairEvent(event) {
   if (!PAIR_JSON) return;
   try {
@@ -801,25 +834,7 @@ async function startSocket() {
   });
 
 
-  sock.ev.on('message-receipt.update', async (updates) => {
-    for (const update of updates || []) {
-      const key = update?.key || update;
-      const id = key?.id || update?.id || update?.messageId;
-      if (id) {
-        noteMessageConfirmation(id, {
-          source: 'message-receipt.update',
-          chatId: key?.remoteJid || update?.remoteJid,
-          participant: update?.participant || update?.userJid,
-          receiptTimestamp: update?.receiptTimestamp,
-          readTimestamp: update?.readTimestamp,
-          playedTimestamp: update?.playedTimestamp,
-          status: update?.status,
-          error: update?.error,
-        });
-      }
-      await handleAsyncProviderUpdate(update);
-    }
-  });
+  installBridgeSocketListeners(sock);
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     // In self-chat mode, your own messages commonly arrive as 'append' rather
@@ -1248,11 +1263,6 @@ async function sendMediaGroup(chatId, items, caption = '', callback = null) {
 
   const imageMessageIds = imageMessages.map(msg => msg?.key?.id).filter(Boolean);
   const messageIds = [album.key.id, ...imageMessageIds].filter(Boolean);
-  const confirmationPromise = waitForMessageConfirmations(imageMessageIds, MEDIA_GROUP_CONFIRM_TIMEOUT_MS);
-  // Attach a rejection handler immediately: image upload/relay can take longer
-  // than the ACK timeout, and Node would otherwise report an unhandled rejection
-  // before we await it after the relays finish.
-  confirmationPromise.catch(() => {});
 
   await storeOutboundMessageForRetry(album, album.message, callback);
   for (const imageMessage of imageMessages) {
@@ -1260,15 +1270,19 @@ async function sendMediaGroup(chatId, items, caption = '', callback = null) {
   }
 
   emitBridgeEvent({ event: 'send_media_group_relay_start', chatId: redactWhatsAppId(chatId), media_count: items.length, albumMessageId: album.key.id, imageMessageIds });
-  await relayMessageRawWithTimeout(chatId, album.message, { messageId: album.key.id });
-  trackSentMessageId(album);
-  if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
-  for (const imageMessage of imageMessages) {
-    await relayMessageRawWithTimeout(chatId, imageMessage.message, { messageId: imageMessage.key.id });
-    trackSentMessageId(imageMessage);
+  const confirmation = await enqueueSend(async () => {
+    const confirmationPromise = waitForMessageConfirmations(imageMessageIds, MEDIA_GROUP_CONFIRM_TIMEOUT_MS);
+    confirmationPromise.catch(() => {});
+    await relayMessageRawNowWithTimeout(chatId, album.message, { messageId: album.key.id });
+    trackSentMessageId(album);
     if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
-  }
-  const confirmation = await confirmationPromise;
+    for (const imageMessage of imageMessages) {
+      await relayMessageRawNowWithTimeout(chatId, imageMessage.message, { messageId: imageMessage.key.id });
+      trackSentMessageId(imageMessage);
+      if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
+    }
+    return confirmationPromise;
+  });
   return { albumMessageId: album.key.id, messageIds, imageMessageIds, confirmed: true, confirmation };
 }
 
@@ -1561,8 +1575,12 @@ if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
       healthPayload,
       setBridgeTestSocket,
       sendMediaGroup,
+      sendWithTimeout,
       relayMessageRawWithTimeout,
+      relayMessageRawNowWithTimeout,
       noteMessageConfirmation,
+      handleMessageReceiptUpdates,
+      installBridgeSocketListeners,
       registeredRoutes,
     },
   });
