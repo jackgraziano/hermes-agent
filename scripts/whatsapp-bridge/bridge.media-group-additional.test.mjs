@@ -24,16 +24,31 @@ function tinyJpeg(name) {
   return filePath;
 }
 
-function testSocket(relays, { onAlbumRelay } = {}) {
+async function waitFor(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(predicate(), true);
+}
+
+function testSocket(relays, { onAlbumRelay, onImageRelay, autoReceipt = true, sendDelayMs = 0, relayDelayMs = 0 } = {}) {
   const ev = new EventEmitter();
   return {
     ev,
     user: { id: 'bot@s.whatsapp.net' },
-    sendMessage: async (jid, payload) => { relays.push({ kind: 'sendMessage', jid, payload }); return { key: { id: 'TEXT-1', remoteJid: jid } }; },
+    sendMessage: async (jid, payload) => {
+      relays.push({ kind: 'sendMessage', jid, payload });
+      if (sendDelayMs > 0) await new Promise(resolve => setTimeout(resolve, sendDelayMs));
+      return { key: { id: 'TEXT-1', remoteJid: jid } };
+    },
     relayMessage: async (jid, message, opts) => {
       relays.push({ kind: message.albumMessage ? 'album' : 'image', jid, message, opts });
       if (message.albumMessage && onAlbumRelay) onAlbumRelay();
-      if (message.imageMessage) {
+      if (message.imageMessage && onImageRelay) onImageRelay(opts.messageId);
+      if (relayDelayMs > 0) await new Promise(resolve => setTimeout(resolve, relayDelayMs));
+      if (message.imageMessage && autoReceipt) {
         setImmediate(() => ev.emit('message-receipt.update', [{
           key: { id: opts.messageId, remoteJid: jid },
           receipt: { userJid: 'participant@s.whatsapp.net', receiptTimestamp: Date.now() },
@@ -81,4 +96,59 @@ test('media group relays are one atomic queue item and never interleave with nor
 
   assert.equal(albumResult.confirmed, true);
   assert.deepEqual(relays.map(r => r.kind), ['album', 'image', 'image', 'sendMessage']);
+});
+
+test('media group releases the global queue after the last child relay while receipts remain pending', async () => {
+  const relays = [];
+  const childIds = [];
+  let sendPromise;
+  const sock = testSocket(relays, {
+    autoReceipt: false,
+    onImageRelay: (id) => {
+      childIds.push(id);
+      if (childIds.length === 2) {
+        setImmediate(() => {
+          sendPromise ||= helpers.sendWithTimeout('120363428592384513@g.us', { text: 'normal while receipts pending' });
+        });
+      }
+    },
+  });
+  helpers.setBridgeTestSocket(sock);
+  helpers.installBridgeSocketListeners(sock);
+
+  const albumPromise = helpers.sendMediaGroup('120363428592384513@g.us', [
+    { filePath: tinyJpeg('pending-a.jpg'), mediaType: 'image' },
+    { filePath: tinyJpeg('pending-b.jpg'), mediaType: 'image' },
+  ], 'pending receipt test');
+
+  await waitFor(() => relays.map(r => r.kind).join(',') === 'album,image,image,sendMessage');
+  assert.deepEqual(relays.map(r => r.kind), ['album', 'image', 'image', 'sendMessage']);
+
+  for (const id of childIds) {
+    sock.ev.emit('message-receipt.update', [{
+      key: { id, remoteJid: '120363428592384513@g.us' },
+      receipt: { userJid: 'participant@s.whatsapp.net', receiptTimestamp: Date.now() },
+    }]);
+  }
+  const albumResult = await albumPromise;
+  await sendPromise;
+  assert.equal(albumResult.confirmed, true);
+});
+
+test('sendWithTimeout starts its timeout after the queued operation reaches the provider', async () => {
+  const relays = [];
+  const sock = testSocket(relays, { relayDelayMs: 150 });
+  helpers.setBridgeTestSocket(sock);
+
+  const blocker = helpers.relayMessageRawWithTimeout(
+    '120363428592384513@g.us',
+    { imageMessage: { mimetype: 'image/jpeg', directPath: '/test' } },
+    { messageId: 'BLOCKER' },
+    1000,
+  );
+  const sendResult = await helpers.sendWithTimeout('120363428592384513@g.us', { text: 'queued send' }, {}, 50);
+  await blocker;
+
+  assert.equal(sendResult.key.id, 'TEXT-1');
+  assert.deepEqual(relays.map(r => r.kind), ['image', 'sendMessage']);
 });
