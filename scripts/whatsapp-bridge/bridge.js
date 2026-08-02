@@ -159,17 +159,17 @@ function sleep(ms) {
 }
 
 function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
-  let timer;
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`sendMessage timed out after ${timeoutMs / 1000}s`)),
-      timeoutMs,
-    );
+  return enqueueSend(() => {
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`sendMessage timed out after ${timeoutMs / 1000}s`)),
+        timeoutMs,
+      );
+    });
+    return Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
+      .finally(() => clearTimeout(timer));
   });
-  return enqueueSend(() =>
-    Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
-      .finally(() => clearTimeout(timer))
-  );
 }
 
 function relayMessageRawWithTimeout(chatId, message, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
@@ -1270,19 +1270,21 @@ async function sendMediaGroup(chatId, items, caption = '', callback = null) {
   }
 
   emitBridgeEvent({ event: 'send_media_group_relay_start', chatId: redactWhatsAppId(chatId), media_count: items.length, albumMessageId: album.key.id, imageMessageIds });
-  const confirmation = await enqueueSend(async () => {
-    const confirmationPromise = waitForMessageConfirmations(imageMessageIds, MEDIA_GROUP_CONFIRM_TIMEOUT_MS);
+  let confirmationPromise;
+  await enqueueSend(async () => {
+    confirmationPromise = waitForMessageConfirmations(imageMessageIds, MEDIA_GROUP_CONFIRM_TIMEOUT_MS);
     confirmationPromise.catch(() => {});
     await relayMessageRawNowWithTimeout(chatId, album.message, { messageId: album.key.id });
     trackSentMessageId(album);
     if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
-    for (const imageMessage of imageMessages) {
+    for (let index = 0; index < imageMessages.length; index += 1) {
+      const imageMessage = imageMessages[index];
       await relayMessageRawNowWithTimeout(chatId, imageMessage.message, { messageId: imageMessage.key.id });
       trackSentMessageId(imageMessage);
-      if (MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
+      if (index < imageMessages.length - 1 && MEDIA_GROUP_ITEM_DELAY_MS > 0) await sleep(MEDIA_GROUP_ITEM_DELAY_MS);
     }
-    return confirmationPromise;
   });
+  const confirmation = await confirmationPromise;
   return { albumMessageId: album.key.id, messageIds, imageMessageIds, confirmed: true, confirmation };
 }
 
