@@ -126,6 +126,10 @@ const SEND_TIMEOUT_MS = parseInt(process.env.WHATSAPP_SEND_TIMEOUT_MS || '60000'
 
 const RETRY_STORE_PATH = process.env.HERMES_WHATSAPP_RETRY_STORE_PATH
   || path.join(path.dirname(SESSION_DIR), 'retry-message-store.json');
+const FORWARD_RULES_FILE = process.env.WHATSAPP_FORWARD_RULES_FILE
+  || path.join(path.dirname(SESSION_DIR), 'forward-rules.json');
+const IGNORE_CHATS_FILE = process.env.WHATSAPP_IGNORE_CHATS_FILE
+  || path.join(path.dirname(SESSION_DIR), 'ignore-chat-ids.json');
 const retryMessageStore = createRetryMessageStore(RETRY_STORE_PATH, {
   retentionMs: parseInt(process.env.HERMES_WHATSAPP_RETRY_STORE_RETENTION_MS || String(14 * 24 * 60 * 60 * 1000), 10),
   maxEntries: parseInt(process.env.HERMES_WHATSAPP_RETRY_STORE_MAX_ENTRIES || '5000', 10),
@@ -268,6 +272,94 @@ function emitBridgeEvent(payload) {
   try {
     console.log(JSON.stringify({ ts: Date.now(), ...payload }));
   } catch {}
+}
+
+function readJsonArrayFile(filePath, label) {
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (Array.isArray(parsed)) return parsed;
+    emitBridgeEvent({ event: `${label}_load_failed`, filePath, error: 'expected JSON array' });
+  } catch (err) {
+    emitBridgeEvent({ event: `${label}_load_failed`, filePath, error: err?.message || String(err) });
+  }
+  return [];
+}
+
+function normalizeChatRuleId(value) {
+  return String(value || '').trim();
+}
+
+function loadForwardRules() {
+  return readJsonArrayFile(FORWARD_RULES_FILE, 'forward_rules')
+    .filter(rule => rule && rule.enabled !== false)
+    .map(rule => ({
+      ...rule,
+      sourceChatId: normalizeChatRuleId(rule.sourceChatId),
+      targetChatId: normalizeChatRuleId(rule.targetChatId),
+      forwardFromMe: rule.forwardFromMe === true,
+    }))
+    .filter(rule => rule.sourceChatId && rule.targetChatId && rule.sourceChatId !== rule.targetChatId);
+}
+
+function loadIgnoredChatIds() {
+  return new Set(readJsonArrayFile(IGNORE_CHATS_FILE, 'ignore_chats')
+    .map(normalizeChatRuleId)
+    .filter(Boolean));
+}
+
+function isIgnoredChat(chatId) {
+  return loadIgnoredChatIds().has(normalizeChatRuleId(chatId));
+}
+
+async function forwardMessageByRules(msg, chatId = msg?.key?.remoteJid) {
+  const sourceChatId = normalizeChatRuleId(chatId);
+  if (!sourceChatId || !msg?.message || !sock) return [];
+
+  const matches = loadForwardRules().filter(rule => rule.sourceChatId === sourceChatId);
+  const results = [];
+  for (const rule of matches) {
+    if (msg.key?.fromMe && !rule.forwardFromMe) {
+      emitBridgeEvent({
+        event: 'forward-rule-skipped',
+        reason: 'from_me_disabled',
+        ruleName: rule.name || '',
+        sourceChatId: redactWhatsAppId(sourceChatId),
+        targetChatId: redactWhatsAppId(rule.targetChatId),
+        originalMessageId: msg.key?.id,
+      });
+      continue;
+    }
+    try {
+      const sent = await sendWithTimeout(rule.targetChatId, { forward: msg, force: true });
+      trackSentMessageId(sent);
+      results.push({
+        ruleName: rule.name || '',
+        sourceChatId,
+        targetChatId: rule.targetChatId,
+        originalMessageId: msg.key?.id,
+        messageId: sent?.key?.id,
+      });
+      emitBridgeEvent({
+        event: 'forward-rule-forwarded',
+        ruleName: rule.name || '',
+        sourceChatId: redactWhatsAppId(sourceChatId),
+        targetChatId: redactWhatsAppId(rule.targetChatId),
+        originalMessageId: msg.key?.id,
+        messageId: sent?.key?.id,
+      });
+    } catch (err) {
+      emitBridgeEvent({
+        event: 'forward-rule-failed',
+        ruleName: rule.name || '',
+        sourceChatId: redactWhatsAppId(sourceChatId),
+        targetChatId: redactWhatsAppId(rule.targetChatId),
+        originalMessageId: msg.key?.id,
+        error: err?.message || String(err),
+      });
+    }
+  }
+  return results;
 }
 
 function messageTypeOf(message) {
@@ -861,6 +953,21 @@ async function startSocket() {
         senderId: redactWhatsAppId(senderId),
         messageKeys: Object.keys(msg.message || {}),
       });
+
+      if (isGroup) {
+        await forwardMessageByRules(msg, chatId);
+      }
+
+      if (isIgnoredChat(chatId)) {
+        emitBridgeEvent({
+          event: 'ignored',
+          reason: 'ignored_chat',
+          chatId: redactWhatsAppId(chatId),
+          senderId: redactWhatsAppId(senderId),
+          messageId: msg.key?.id,
+        });
+        continue;
+      }
 
       // Handle fromMe messages based on mode
       let fromOwner = false;
@@ -1576,6 +1683,10 @@ if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
       app,
       healthPayload,
       setBridgeTestSocket,
+      loadForwardRules,
+      loadIgnoredChatIds,
+      isIgnoredChat,
+      forwardMessageByRules,
       sendMediaGroup,
       sendWithTimeout,
       relayMessageRawWithTimeout,
