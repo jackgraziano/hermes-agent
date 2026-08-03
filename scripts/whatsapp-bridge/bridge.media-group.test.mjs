@@ -29,6 +29,7 @@ function appHasPostRoute(pathname) {
 test('health declares media-group, retry-store and fail-closed capabilities', () => {
   const caps = helpers.healthPayload().capabilities;
   assert.equal(caps.media_group_v1, true);
+  assert.equal(caps.media_group_confirmation_v2, true);
   assert.equal(caps.retry_store_v1, true);
   assert.equal(caps.empty_message_fail_closed, true);
 });

@@ -374,14 +374,19 @@ function validateOutboundPayload(payload) {
   return Object.entries(payload).some(([key, value]) => key !== 'caption' && key !== 'contextInfo' && value !== undefined && value !== null && value !== '');
 }
 
-async function storeOutboundMessageForRetry(sent, fallbackPayload = null, callback = null) {
+async function storeOutboundMessageForRetry(sent, fallbackPayload = null, callback = null, metadata = {}) {
   const remoteJid = sent?.key?.remoteJid;
   const messageId = sent?.key?.id;
   const message = sent?.message || fallbackPayload;
   if (!remoteJid || !messageId || !message || !validateOutboundPayload(message)) return false;
   try {
     const protobufBase64 = Buffer.from(proto.Message.encode(message).finish()).toString('base64');
-    await retryMessageStore.set(remoteJid, messageId, protobufBase64, { messageType: messageTypeOf(message), callback });
+    await retryMessageStore.set(remoteJid, messageId, protobufBase64, {
+      messageType: messageTypeOf(message),
+      callback,
+      mediaGroup: metadata?.mediaGroup,
+      confirmation: metadata?.confirmation,
+    });
     emitBridgeEvent({ event: 'retry_store_saved', messageId, chatId: redactWhatsAppId(remoteJid), messageType: messageTypeOf(message) });
     return true;
   } catch (err) {
@@ -408,6 +413,63 @@ async function getStoredMessageForRetry(key) {
     emitBridgeEvent({ event: 'retry_store_decode_failed', messageId, chatId: redactWhatsAppId(remoteJid), error: err?.message || String(err) });
     return undefined;
   }
+}
+
+function durableConfirmationFromEvidence(messageId, evidence) {
+  return {
+    positive: true,
+    recipientReceipt: true,
+    messageId: String(messageId),
+    source: evidence?.source || 'message-receipt.update',
+    confirmedAt: Date.now(),
+    receiptTimestamp: evidence?.receiptTimestamp,
+    readTimestamp: evidence?.readTimestamp,
+    playedTimestamp: evidence?.playedTimestamp,
+  };
+}
+
+async function persistPositiveMessageConfirmation(remoteJid, messageId, evidence) {
+  if (!remoteJid || !messageId || !confirmationHasRecipientReceipt(evidence)) return false;
+  let mediaGroup = mediaGroupsByMessageId.get(String(messageId)) || null;
+  if (!mediaGroup) {
+    const entry = await retryMessageStore.get(remoteJid, messageId);
+    mediaGroup = rememberMediaGroup(entry?.mediaGroup);
+  }
+  const messageIds = mediaGroup
+    ? [mediaGroup.albumMessageId, ...mediaGroup.imageMessageIds]
+    : [String(messageId)];
+  const confirmation = durableConfirmationFromEvidence(messageId, evidence);
+  const updates = await Promise.all(
+    messageIds.map(id => retryMessageStore.updateMetadata(remoteJid, id, {
+      ...(mediaGroup ? { mediaGroup } : {}),
+      confirmation,
+    }))
+  );
+  emitBridgeEvent({
+    event: 'positive_confirmation_persisted',
+    messageId: String(messageId),
+    chatId: redactWhatsAppId(remoteJid),
+    mediaGroup: Boolean(mediaGroup),
+    updatedEntries: updates.filter(Boolean).length,
+  });
+  return updates.some(Boolean);
+}
+
+async function hasPositiveDeliveryEvidence(remoteJid, messageId, entry = null) {
+  const normalized = String(messageId || '');
+  if (confirmationHasRecipientReceipt(latestMessageConfirmations.get(normalized))) return true;
+  const inMemoryGroup = mediaGroupsByMessageId.get(normalized);
+  if (inMemoryGroup && confirmedMediaGroups.has(inMemoryGroup.albumMessageId)) return true;
+  const stored = entry || (remoteJid && normalized
+    ? await retryMessageStore.get(remoteJid, normalized)
+    : null);
+  const mediaGroup = rememberMediaGroup(stored?.mediaGroup);
+  if (stored?.confirmation?.positive === true && stored?.confirmation?.recipientReceipt === true) {
+    if (mediaGroup) confirmedMediaGroups.set(mediaGroup.albumMessageId, stored.confirmation);
+    return true;
+  }
+  if (mediaGroup && confirmedMediaGroups.has(mediaGroup.albumMessageId)) return true;
+  return false;
 }
 
 function signCallbackPayload(rawBody, timestamp, secret = CALLBACK_SECRET) {
@@ -459,6 +521,14 @@ async function callbackPayloadFromAsyncError(updateLike) {
   const isSmax479 = Number(code) === 479 || /smax-invalid|\b479\b/i.test(text);
   if (!messageId || !isSmax479) return null;
   const entry = remoteJid ? await retryMessageStore.get(remoteJid, messageId) : null;
+  if (await hasPositiveDeliveryEvidence(remoteJid, messageId, entry)) {
+    emitBridgeEvent({
+      event: 'smax_invalid_ignored_after_positive_confirmation',
+      messageId,
+      chatId: redactWhatsAppId(remoteJid),
+    });
+    return null;
+  }
   const callback = entry?.callback && typeof entry.callback === 'object' ? entry.callback : {};
   const correlation = String(callback.correlation_id || callback.delivery_id || callback.artifact_id || updateLike?.delivery_id || updateLike?.deliveryId || '').trim();
   return {
@@ -545,12 +615,69 @@ const messageStore = createBoundedMessageStore(512);
 // status, so media-group confirmation must listen to both.
 const latestMessageConfirmations = new Map();
 const pendingMessageConfirmations = new Map();
+const mediaGroupsByMessageId = new Map();
+const confirmedMediaGroups = new Map();
+
+function confirmationHasRecipientReceipt(evidence) {
+  return Boolean(
+    evidence
+    && (evidence.receiptTimestamp || evidence.readTimestamp || evidence.playedTimestamp)
+  );
+}
 
 function confirmationIsPositive(evidence) {
   if (!evidence) return false;
   if (evidence.status >= proto.WebMessageInfo.Status.SERVER_ACK) return true;
-  if (evidence.receiptTimestamp || evidence.readTimestamp || evidence.playedTimestamp) return true;
+  if (confirmationHasRecipientReceipt(evidence)) return true;
   return false;
+}
+
+function confirmationIsError(evidence) {
+  return Boolean(
+    evidence
+    && (evidence.status === proto.WebMessageInfo.Status.ERROR || evidence.error)
+  );
+}
+
+function normalizeMediaGroupMetadata(mediaGroup) {
+  if (!mediaGroup || typeof mediaGroup !== 'object') return null;
+  const albumMessageId = String(mediaGroup.albumMessageId || '').trim();
+  const imageMessageIds = Array.from(new Set(
+    (Array.isArray(mediaGroup.imageMessageIds) ? mediaGroup.imageMessageIds : [])
+      .filter(Boolean)
+      .map(String)
+  ));
+  if (!albumMessageId || !imageMessageIds.length) return null;
+  return { albumMessageId, imageMessageIds };
+}
+
+function rememberMediaGroup(mediaGroup) {
+  const normalized = normalizeMediaGroupMetadata(mediaGroup);
+  if (!normalized) return null;
+  for (const id of [normalized.albumMessageId, ...normalized.imageMessageIds]) {
+    mediaGroupsByMessageId.set(id, normalized);
+  }
+  while (mediaGroupsByMessageId.size > 2000) {
+    mediaGroupsByMessageId.delete(mediaGroupsByMessageId.keys().next().value);
+  }
+  return normalized;
+}
+
+function rememberConfirmedMediaGroup(messageId, evidence) {
+  const mediaGroup = mediaGroupsByMessageId.get(String(messageId || ''));
+  if (!mediaGroup || !confirmationHasRecipientReceipt(evidence)) return null;
+  confirmedMediaGroups.set(mediaGroup.albumMessageId, {
+    messageId: String(messageId),
+    at: Date.now(),
+    source: evidence.source || 'message-receipt.update',
+    receiptTimestamp: evidence.receiptTimestamp,
+    readTimestamp: evidence.readTimestamp,
+    playedTimestamp: evidence.playedTimestamp,
+  });
+  while (confirmedMediaGroups.size > 500) {
+    confirmedMediaGroups.delete(confirmedMediaGroups.keys().next().value);
+  }
+  return mediaGroup;
 }
 
 function confirmationSnapshot(waiter) {
@@ -558,6 +685,8 @@ function confirmationSnapshot(waiter) {
     confirmed: Object.keys(waiter.confirmed),
     pending: Array.from(waiter.pending),
     events: waiter.events,
+    errors: waiter.errors,
+    confirmationMode: waiter.confirmationMode || 'all_message_ids',
   };
 }
 
@@ -572,15 +701,6 @@ function unregisterConfirmationWaiter(waiter) {
 
 function maybeFinishConfirmationWaiter(waiter) {
   if (waiter.done) return;
-  if (waiter.errors.length) {
-    waiter.done = true;
-    clearTimeout(waiter.timer);
-    unregisterConfirmationWaiter(waiter);
-    const err = new Error(`message confirmation failed for ${waiter.errors[0].id}: ${waiter.errors[0].error || waiter.errors[0].status}`);
-    err.confirmation = confirmationSnapshot(waiter);
-    waiter.reject(err);
-    return;
-  }
   if (waiter.pending.size === 0) {
     waiter.done = true;
     clearTimeout(waiter.timer);
@@ -593,31 +713,69 @@ function noteMessageConfirmation(messageId, evidence = {}) {
   if (!messageId) return;
   const normalized = String(messageId);
   const event = { id: normalized, at: Date.now(), ...evidence };
-  latestMessageConfirmations.set(normalized, event);
+  const previous = latestMessageConfirmations.get(normalized);
+  const ignoredDowngrade = confirmationIsPositive(previous)
+    && confirmationIsError(event)
+    && !confirmationIsPositive(event);
+  if (!ignoredDowngrade) {
+    latestMessageConfirmations.set(normalized, event);
+  }
   if (latestMessageConfirmations.size > 500) {
     const first = latestMessageConfirmations.keys().next().value;
     latestMessageConfirmations.delete(first);
   }
   emitBridgeEvent({ event: 'message_confirmation', messageId: normalized, ...event });
+  if (ignoredDowngrade) {
+    emitBridgeEvent({
+      event: 'message_confirmation_downgrade_ignored',
+      messageId: normalized,
+      source: event.source,
+      status: event.status,
+      error: event.error,
+    });
+  }
+  const mediaGroup = rememberConfirmedMediaGroup(normalized, event);
   const waiters = pendingMessageConfirmations.get(normalized);
   if (!waiters) return;
   for (const waiter of Array.from(waiters)) {
     waiter.events.push(event);
-    if (event.status === proto.WebMessageInfo.Status.ERROR || event.error) {
-      waiter.errors.push(event);
+    if (waiter.mediaGroup && mediaGroup && confirmationHasRecipientReceipt(event)) {
+      waiter.confirmationMode = 'media_group_recipient_receipt';
+      for (const id of waiter.ids) {
+        waiter.pending.delete(id);
+        waiter.confirmed[id] = id === normalized
+          ? event
+          : { ...event, id, inferredFromMediaGroupReceipt: normalized };
+      }
     } else if (confirmationIsPositive(event)) {
       waiter.pending.delete(normalized);
       waiter.confirmed[normalized] = event;
+    } else if (confirmationIsError(event) && !waiter.confirmed[normalized]) {
+      // Provider errors can race with a later group receipt. Keep the waiter
+      // alive until either positive evidence arrives or the timeout expires.
+      waiter.errors.push(event);
     }
     maybeFinishConfirmationWaiter(waiter);
   }
 }
 
-function waitForMessageConfirmations(ids, timeoutMs = MEDIA_GROUP_CONFIRM_TIMEOUT_MS) {
+function waitForMessageConfirmations(ids, timeoutMs = MEDIA_GROUP_CONFIRM_TIMEOUT_MS, options = {}) {
   const wanted = Array.from(new Set((ids || []).filter(Boolean).map(String)));
   if (!wanted.length) return Promise.resolve({ confirmed: [], pending: [], events: [] });
   return new Promise((resolve, reject) => {
-    const waiter = { ids: wanted, pending: new Set(wanted), confirmed: {}, events: [], errors: [], done: false, resolve, reject, timer: null };
+    const waiter = {
+      ids: wanted,
+      pending: new Set(wanted),
+      confirmed: {},
+      events: [],
+      errors: [],
+      done: false,
+      resolve,
+      reject,
+      timer: null,
+      mediaGroup: options.mediaGroup === true,
+      confirmationMode: '',
+    };
     for (const id of wanted) {
       if (!pendingMessageConfirmations.has(id)) pendingMessageConfirmations.set(id, new Set());
       pendingMessageConfirmations.get(id).add(waiter);
@@ -632,7 +790,10 @@ function waitForMessageConfirmations(ids, timeoutMs = MEDIA_GROUP_CONFIRM_TIMEOU
       if (waiter.done) return;
       waiter.done = true;
       unregisterConfirmationWaiter(waiter);
-      const err = new Error(`message confirmation timed out after ${timeoutMs}ms`);
+      const firstError = waiter.errors[0];
+      const err = firstError
+        ? new Error(`message confirmation failed for ${firstError.id}: ${firstError.error || firstError.status}`)
+        : new Error(`message confirmation timed out after ${timeoutMs}ms`);
       err.confirmation = confirmationSnapshot(waiter);
       reject(err);
     }, timeoutMs);
@@ -758,19 +919,23 @@ function handleMessageReceiptUpdates(updates) {
     const key = update?.key || update;
     const receipt = update?.receipt || {};
     const id = key?.id || update?.id || update?.messageId;
+    const evidence = {
+      source: 'message-receipt.update',
+      chatId: key?.remoteJid || update?.remoteJid,
+      participant: receipt?.userJid || update?.participant || update?.userJid,
+      receiptTimestamp: receipt?.receiptTimestamp ?? update?.receiptTimestamp,
+      readTimestamp: receipt?.readTimestamp ?? update?.readTimestamp,
+      playedTimestamp: receipt?.playedTimestamp ?? update?.playedTimestamp,
+      status: update?.status,
+      error: update?.error,
+    };
     if (id) {
-      noteMessageConfirmation(id, {
-        source: 'message-receipt.update',
-        chatId: key?.remoteJid || update?.remoteJid,
-        participant: receipt?.userJid || update?.participant || update?.userJid,
-        receiptTimestamp: receipt?.receiptTimestamp ?? update?.receiptTimestamp,
-        readTimestamp: receipt?.readTimestamp ?? update?.readTimestamp,
-        playedTimestamp: receipt?.playedTimestamp ?? update?.playedTimestamp,
-        status: update?.status,
-        error: update?.error,
-      });
+      noteMessageConfirmation(id, evidence);
     }
-    jobs.push(handleAsyncProviderUpdate(update));
+    const persist = id && confirmationHasRecipientReceipt(evidence)
+      ? persistPositiveMessageConfirmation(evidence.chatId, id, evidence)
+      : Promise.resolve(false);
+    jobs.push(persist.then(() => handleAsyncProviderUpdate(update)));
   }
   return Promise.all(jobs);
 }
@@ -1370,16 +1535,24 @@ async function sendMediaGroup(chatId, items, caption = '', callback = null) {
 
   const imageMessageIds = imageMessages.map(msg => msg?.key?.id).filter(Boolean);
   const messageIds = [album.key.id, ...imageMessageIds].filter(Boolean);
+  const mediaGroup = rememberMediaGroup({
+    albumMessageId: album.key.id,
+    imageMessageIds,
+  });
 
-  await storeOutboundMessageForRetry(album, album.message, callback);
+  await storeOutboundMessageForRetry(album, album.message, callback, { mediaGroup });
   for (const imageMessage of imageMessages) {
-    await storeOutboundMessageForRetry(imageMessage, imageMessage.message, callback);
+    await storeOutboundMessageForRetry(imageMessage, imageMessage.message, callback, { mediaGroup });
   }
 
   emitBridgeEvent({ event: 'send_media_group_relay_start', chatId: redactWhatsAppId(chatId), media_count: items.length, albumMessageId: album.key.id, imageMessageIds });
   let confirmationPromise;
   await enqueueSend(async () => {
-    confirmationPromise = waitForMessageConfirmations(imageMessageIds, MEDIA_GROUP_CONFIRM_TIMEOUT_MS);
+    confirmationPromise = waitForMessageConfirmations(
+      imageMessageIds,
+      MEDIA_GROUP_CONFIRM_TIMEOUT_MS,
+      { mediaGroup: true },
+    );
     confirmationPromise.catch(() => {});
     await relayMessageRawNowWithTimeout(chatId, album.message, { messageId: album.key.id });
     trackSentMessageId(album);
@@ -1658,6 +1831,7 @@ function healthPayload() {
     sendReadReceipts: SEND_READ_RECEIPTS,
     capabilities: {
       media_group_v1: true,
+      media_group_confirmation_v2: true,
       retry_store_v1: true,
       empty_message_fail_closed: true,
     },
@@ -1675,6 +1849,8 @@ if (process.env.HERMES_WHATSAPP_BRIDGE_TEST === '1') {
     __hermesWhatsAppBridgeTest: {
       storeOutboundMessageForRetry,
       getStoredMessageForRetry,
+      persistPositiveMessageConfirmation,
+      hasPositiveDeliveryEvidence,
       validateOutboundPayload,
       callbackPayloadFromAsyncError,
       handleAsyncProviderUpdate,

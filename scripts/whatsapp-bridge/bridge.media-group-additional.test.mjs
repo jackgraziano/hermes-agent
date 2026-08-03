@@ -77,6 +77,70 @@ test('real Baileys message-receipt.update shape confirms child messages through 
   assert.equal(result.confirmation.events.every(event => event.participant === 'participant@s.whatsapp.net'), true);
 });
 
+test('one recipient receipt confirms the native album and a later 479 cannot downgrade it', async () => {
+  const relays = [];
+  const childIds = [];
+  const sock = testSocket(relays, {
+    autoReceipt: false,
+    onImageRelay: id => childIds.push(id),
+  });
+  helpers.setBridgeTestSocket(sock);
+
+  const albumPromise = helpers.sendMediaGroup('120363428592384513@g.us', [
+    { filePath: tinyJpeg('prod-regression-24h.jpg'), mediaType: 'image' },
+    { filePath: tinyJpeg('prod-regression-5d.jpg'), mediaType: 'image' },
+    { filePath: tinyJpeg('prod-regression-month.jpg'), mediaType: 'image' },
+  ], 'production regression receipt test', {
+    delivery_id: 'artifact-1224',
+    artifact_id: 'artifact-1224',
+    correlation_id: 'artifact-1224',
+  });
+
+  await waitFor(() => childIds.length === 3);
+  await helpers.handleMessageReceiptUpdates([{
+    key: { id: childIds[0], remoteJid: '120363428592384513@g.us' },
+    receipt: {
+      userJid: 'participant@s.whatsapp.net',
+      readTimestamp: Date.now(),
+    },
+  }]);
+
+  helpers.noteMessageConfirmation(childIds[0], {
+    source: 'messages.update',
+    chatId: '120363428592384513@g.us',
+    status: 0,
+  });
+  const conflicting479 = await helpers.callbackPayloadFromAsyncError({
+    key: { id: childIds[0], remoteJid: '120363428592384513@g.us' },
+    update: {
+      status: 0,
+      error: { output: { statusCode: 479 }, message: 'smax-invalid' },
+    },
+  });
+
+  const result = await albumPromise;
+  assert.equal(result.confirmed, true);
+  assert.equal(result.confirmation.confirmationMode, 'media_group_recipient_receipt');
+  assert.deepEqual(result.confirmation.pending, []);
+  assert.deepEqual(new Set(result.confirmation.confirmed), new Set(childIds));
+  assert.equal(conflicting479, null);
+
+  const persistedSibling = await helpers.retryMessageStore.get(
+    '120363428592384513@g.us',
+    childIds[2],
+  );
+  assert.equal(persistedSibling.confirmation.positive, true);
+  assert.equal(persistedSibling.confirmation.recipientReceipt, true);
+  assert.equal(
+    await helpers.hasPositiveDeliveryEvidence(
+      '120363428592384513@g.us',
+      childIds[2],
+      persistedSibling,
+    ),
+    true,
+  );
+});
+
 test('media group relays are one atomic queue item and never interleave with normal sends', async () => {
   const relays = [];
   let sendPromise;

@@ -7,6 +7,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'hermes-forward-rules-test-'));
 process.env.HERMES_WHATSAPP_BRIDGE_TEST = '1';
 process.env.WHATSAPP_FORWARD_RULES_FILE = join(tmp, 'forward-rules.json');
 process.env.WHATSAPP_IGNORE_CHATS_FILE = join(tmp, 'ignore-chat-ids.json');
+process.argv.push('--session', join(tmp, 'session'));
 
 writeFileSync(process.env.WHATSAPP_FORWARD_RULES_FILE, JSON.stringify([
   {

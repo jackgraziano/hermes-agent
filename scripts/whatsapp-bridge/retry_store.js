@@ -66,6 +66,12 @@ function normalizeStore(parsed) {
       callback: entry.callback && typeof entry.callback === 'object' && !Array.isArray(entry.callback)
         ? entry.callback
         : undefined,
+      mediaGroup: entry.mediaGroup && typeof entry.mediaGroup === 'object' && !Array.isArray(entry.mediaGroup)
+        ? entry.mediaGroup
+        : undefined,
+      confirmation: entry.confirmation && typeof entry.confirmation === 'object' && !Array.isArray(entry.confirmation)
+        ? entry.confirmation
+        : undefined,
     };
   }
   return { version: 1, entries };
@@ -177,6 +183,12 @@ export class RetryMessageStore {
         callback: extra.callback && typeof extra.callback === 'object' && !Array.isArray(extra.callback)
           ? extra.callback
           : undefined,
+        mediaGroup: extra.mediaGroup && typeof extra.mediaGroup === 'object' && !Array.isArray(extra.mediaGroup)
+          ? extra.mediaGroup
+          : undefined,
+        confirmation: extra.confirmation && typeof extra.confirmation === 'object' && !Array.isArray(extra.confirmation)
+          ? extra.confirmation
+          : undefined,
         };
       // Keep the write path bounded. Expensive long-term cleanup is also queued
       // below, but this prevents unbounded file growth before the background pass.
@@ -184,6 +196,23 @@ export class RetryMessageStore {
     });
     this.schedulePrune();
     return true;
+  }
+
+  async updateMetadata(remoteJid, messageId, metadata = {}) {
+    if (!remoteJid || !messageId || !metadata || typeof metadata !== 'object') return false;
+    return this.mutex.run(async () => {
+      const store = await this.readUnlocked();
+      const entry = store.entries?.[this.key(remoteJid, messageId)];
+      if (!entry) return false;
+      if (metadata.mediaGroup && typeof metadata.mediaGroup === 'object' && !Array.isArray(metadata.mediaGroup)) {
+        entry.mediaGroup = metadata.mediaGroup;
+      }
+      if (metadata.confirmation && typeof metadata.confirmation === 'object' && !Array.isArray(metadata.confirmation)) {
+        entry.confirmation = metadata.confirmation;
+      }
+      await this.writeUnlocked(store);
+      return true;
+    });
   }
 
   async get(remoteJid, messageId) {
