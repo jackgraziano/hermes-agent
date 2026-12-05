@@ -70,14 +70,12 @@ def resolve_request_profile(adapter: Any, request: Any):
             alias and _prefix_names_served_profile("default") and _handle_is_free())
         return None if served else _PROFILE_REJECTED
     try:
-        from hermes_cli.profiles import profiles_to_serve
-        served = {name for name, _ in profiles_to_serve(multiplex=True)}
+        from hermes_cli.profiles_serving import serves_profile
+        if serves_profile(profile):
+            return profile
+        if alias and serves_profile("default") and _handle_is_free():
+            return "default"
     except Exception:
         # Fail closed: a prefix this gateway cannot prove it serves is a 404.
         logger.warning("Cannot list served profiles for /p/%s/", profile, exc_info=True)
-        return _PROFILE_REJECTED
-    if profile in served:
-        return profile
-    if alias and "default" in served and _handle_is_free():
-        return "default"
     return _PROFILE_REJECTED

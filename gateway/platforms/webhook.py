@@ -518,11 +518,10 @@ class WebhookAdapter(BasePlatformAdapter):
                     return None
             return _PROFILE_REJECTED
         try:
-            from hermes_cli.profiles import profiles_to_serve
-            served = {name for name, _ in profiles_to_serve(multiplex=True)}
+            from hermes_cli.profiles_serving import serves_profile
+            return profile if serves_profile(profile) else _PROFILE_REJECTED
         except Exception:
             return _PROFILE_REJECTED
-        return profile if profile in served else _PROFILE_REJECTED
 
     @staticmethod
     def _route_allows_profile(route_config: dict, request_profile: Optional[str]) -> bool:

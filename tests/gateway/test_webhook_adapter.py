@@ -1224,6 +1224,9 @@ class TestMultiplexProfileWebhookAuthentication:
                 ("other", tmp_path / "profiles" / "other"),
             ],
         )
+        monkeypatch.setattr(
+            "hermes_cli.profiles_serving.serves_profile", lambda name: name in {"default", "worker", "other"},
+        )
 
     @staticmethod
     def _app(adapter):
