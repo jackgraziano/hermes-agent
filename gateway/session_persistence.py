@@ -317,13 +317,35 @@ class SessionPersistenceMixin:
         published. Deliberately lock-free: several callers already hold ``_lock``."""
         if not session_id:
             return None
+        # Multiplex: session ids are client-chosen on /v1/chat/completions, and ``_entries`` holds every
+        # profile's sessions, so a turn bound to one profile must only ever adopt its own profile's key --
+        # otherwise profile B naming A's id reads A's history out of A's store. Unscoped background work
+        # (no profile bound) still sees every profile's ids.
+        scope = self._bound_multiplex_profile()
+
+        def _ours(key: Optional[str]) -> bool:
+            return scope is None or (self._named_profile_for_key(key) or "default") == scope
+
         try:
             for entry in list(self._entries.values()):
-                if entry.session_id == session_id:
+                if entry.session_id == session_id and _ours(entry.session_key):
                     return entry.session_key
         except Exception:
             pass  # bare stores / foreign entry objects in suites
-        return (getattr(self, "_session_owner_hints", None) or {}).get(session_id)
+        hint = (getattr(self, "_session_owner_hints", None) or {}).get(session_id)
+        return hint if hint is not None and _ours(hint) else None
+
+    def _bound_multiplex_profile(self) -> Optional[str]:
+        """Under multiplex, the profile the current turn is bound to (its home override), else None."""
+        if not getattr(self.config, "multiplex_profiles", False):
+            return None
+        try:
+            from hermes_constants import get_hermes_home_override, profile_name_for_home
+            home = get_hermes_home_override()
+            # A bound home no profile name resolves to matches no key (fail closed: the ambient store).
+            return (profile_name_for_home(home) or "\x00unresolved") if home else None
+        except Exception:
+            return None
 
     def _persistence_for_session_id(self, session_id: Optional[str]):
         """The storage interface handle on the store holding *session_id*'s row (owner from the index or a
