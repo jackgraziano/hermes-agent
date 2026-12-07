@@ -138,6 +138,22 @@ class TestSkillManageCrossProfileErrorUX:
         assert "not found in active profile 'hermes-security'" in err
         assert "default" in err
 
+    def test_multiplexed_gateway_never_names_other_profiles(self, fake_hermes, monkeypatch):
+        """Under multiplex the other profiles are other tenants: the error must not reveal that one of them holds a
+        skill of that name, nor its profile name or path."""
+        self._make_skill_in_profile(fake_hermes["coder_home"], "tenant-secret-skill")
+        import importlib
+        import tools.skill_manager_tool
+        importlib.reload(tools.skill_manager_tool)
+        from tools.skill_manager_tool import _skill_not_found_error
+        import agent.secret_scope as secret_scope
+        monkeypatch.setattr(secret_scope, "is_multiplex_active", lambda: True)
+
+        err = _skill_not_found_error("tenant-secret-skill")
+        assert "not found in active profile 'hermes-security'" in err
+        assert "'coder'" not in err and "profiles/" not in err
+        assert "skills_list" in err
+
     def test_genuinely_missing_skill_keeps_helpful_hint(
         self, fake_hermes, monkeypatch
     ):

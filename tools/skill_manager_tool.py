@@ -306,8 +306,15 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
 
 def _find_skill_in_other_profiles(name: str) -> list[tuple[str, Path]]:
     """``(profile, skill_dir)`` pairs for OTHER profiles holding ``name`` (so the not-found
-    error can explain a wrong-profile mistake). Fail-quiet."""
+    error can explain a wrong-profile mistake). Fail-quiet.
+
+    Empty in a multiplexing process: there the other profiles are other tenants, and naming them
+    (with their paths) would tell one agent which skills and profiles its neighbours have."""
     matches: list[tuple[str, Path]] = []
+    with suppress(Exception):
+        from agent.secret_scope import is_multiplex_active
+        if is_multiplex_active():
+            return matches
     try:
         from hermes_constants import get_default_hermes_root
         root = get_default_hermes_root()
